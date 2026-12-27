@@ -8,6 +8,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <utility>
 
@@ -192,6 +193,106 @@ lt::download_priority_t transmission_to_libtorrent_priority(int priority)
     if (priority < 0) return lt::low_priority; // -1 low
     if (priority > 0) return lt::top_priority; // 1 high
     return lt::default_priority; // 0 normal
+}
+
+// MSB-first bit test, the order Transmission (and libtorrent) use
+// for resume bitfields.
+bool bitfield_get(std::string_view data, std::size_t index)
+{
+    return index / 8 < data.size()
+        && (static_cast<unsigned char>(data[index / 8]) & (1u << (7 - (index % 8)))) != 0;
+}
+
+void set_have_bit(lt::add_torrent_params& params, std::int64_t piece)
+{
+    params.have_pieces.set_bit(lt::piece_index_t(static_cast<std::int32_t>(piece)));
+}
+
+// Translates a Transmission `progress` dict into have_pieces /
+// unfinished_pieces. `blocks` is the fine-grained (16 KiB) truth;
+// `pieces` is only a fallback when blocks is "none"/missing.
+void apply_transmission_progress(lt::add_torrent_params& params, lt::torrent_info const& ti,
+                                 lt::bdecode_node const& progress)
+{
+    int const num_pieces = ti.num_pieces();
+    if (num_pieces <= 0)
+    {
+        return;
+    }
+    std::string const pieces = progress.dict_find_string("pieces")
+        ? progress.dict_find_string("pieces").string_value().to_string()
+        : std::string{};
+    std::string const blocks = progress.dict_find_string("blocks")
+        ? progress.dict_find_string("blocks").string_value().to_string()
+        : std::string{};
+    if (blocks == "all" || pieces == "all")
+    {
+        params.have_pieces.resize(num_pieces);
+        for (int piece = 0; piece < num_pieces; ++piece)
+        {
+            set_have_bit(params, piece);
+        }
+        return;
+    }
+    if (!blocks.empty() && blocks != "none")
+    {
+        constexpr std::int64_t kBlockSize = 16384;
+        std::int64_t const piece_length = ti.piece_length();
+        std::int64_t const total_size = ti.total_size();
+        params.have_pieces.resize(num_pieces);
+        for (int piece = 0; piece < num_pieces; ++piece)
+        {
+            std::int64_t const piece_start = static_cast<std::int64_t>(piece) * piece_length;
+            std::int64_t const piece_end = std::min(total_size, piece_start + piece_length);
+            std::int64_t const first_block = piece_start / kBlockSize;
+            std::int64_t const num_blocks =
+                (piece_end - piece_start + kBlockSize - 1) / kBlockSize;
+            bool all = num_blocks > 0;
+            bool any = false;
+            for (std::int64_t b = 0; b < num_blocks; ++b)
+            {
+                if (bitfield_get(blocks, static_cast<std::size_t>(first_block + b)))
+                {
+                    any = true;
+                }
+                else
+                {
+                    all = false;
+                }
+            }
+            if (all)
+            {
+                set_have_bit(params, piece);
+            }
+            else if (any)
+            {
+                std::string mask((static_cast<std::size_t>(num_blocks) + 7) / 8, '\0');
+                for (std::int64_t b = 0; b < num_blocks; ++b)
+                {
+                    if (bitfield_get(blocks, static_cast<std::size_t>(first_block + b)))
+                    {
+                        mask[static_cast<std::size_t>(b) / 8] = static_cast<char>(
+                            mask[static_cast<std::size_t>(b) / 8]
+                            | (1u << (7 - (static_cast<std::size_t>(b) % 8))));
+                    }
+                }
+                params.unfinished_pieces[lt::piece_index_t(static_cast<std::int32_t>(piece))]
+                    .assign(mask.data(), static_cast<int>(num_blocks));
+            }
+        }
+        return;
+    }
+    if (!pieces.empty() && pieces != "none")
+    {
+        params.have_pieces.resize(num_pieces);
+        for (int piece = 0; piece < num_pieces; ++piece)
+        {
+            if (bitfield_get(pieces, static_cast<std::size_t>(piece)))
+            {
+                set_have_bit(params, piece);
+            }
+        }
+    }
 }
 
 } // namespace
@@ -2236,6 +2337,192 @@ void TorrentStore::save_resume_all()
     save_stats();
 }
 
+bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
+                                               std::filesystem::path const& resume_path)
+{
+    std::string const destination = root.dict_find_string("destination")
+        ? root.dict_find_string("destination").string_value().to_string()
+        : std::string{};
+    if (destination.empty())
+    {
+        return false;
+    }
+    std::filesystem::path const torrent_file = resume_path.parent_path().parent_path()
+        / "torrents" / (resume_path.stem().string() + ".torrent");
+    if (!std::filesystem::is_regular_file(torrent_file))
+    {
+        return false;
+    }
+    std::ifstream in(torrent_file, std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+    if (bytes.empty())
+    {
+        return false;
+    }
+    lt::error_code ec;
+    lt::torrent_info ti(bytes.data(), static_cast<int>(bytes.size()), ec);
+    if (ec)
+    {
+        return false;
+    }
+
+    lt::add_torrent_params params;
+    params.ti = std::make_shared<lt::torrent_info>(ti); // torrent_info has no move ctor
+    params.info_hashes = ti.info_hashes();
+    params.save_path = destination;
+    bool const paused = root.dict_find_int_value("paused", 1) != 0;
+    if (paused)
+    {
+        params.flags |= lt::torrent_flags::paused;
+    }
+    else
+    {
+        params.flags &= ~lt::torrent_flags::paused;
+    }
+    params.flags &= ~lt::torrent_flags::auto_managed;
+    params.flags &= ~lt::torrent_flags::duplicate_is_error;
+    if (auto const progress = root.dict_find_dict("progress"))
+    {
+        apply_transmission_progress(params, ti, progress);
+    }
+    // File priorities: `dnd` (do-not-download) beats `priority`
+    // (-1 low / 0 normal / 1 high), mirroring set_file_priority.
+    if (auto const dnd = root.dict_find_list("dnd"); dnd && dnd.list_size() == ti.num_files())
+    {
+        std::vector<lt::download_priority_t> priorities;
+        priorities.reserve(static_cast<std::size_t>(ti.num_files()));
+        auto const priority_list = root.dict_find_list("priority");
+        for (int i = 0; i < ti.num_files(); ++i)
+        {
+            if (dnd.list_int_value_at(i) != 0)
+            {
+                priorities.push_back(lt::dont_download);
+            }
+            else if (priority_list && i < priority_list.list_size())
+            {
+                priorities.push_back(transmission_to_libtorrent_priority(
+                    priority_list.list_int_value_at(i)));
+            }
+            else
+            {
+                priorities.push_back(lt::default_priority);
+            }
+        }
+        params.file_priorities = std::move(priorities);
+    }
+    // Totals / times and direct handle limits, in native units.
+    params.total_uploaded = root.dict_find_int_value("uploaded", 0);
+    params.total_downloaded = root.dict_find_int_value("downloaded", 0);
+    params.added_time = static_cast<std::time_t>(root.dict_find_int_value("added-date", 0));
+    params.completed_time = static_cast<std::time_t>(root.dict_find_int_value("done-date", 0));
+    params.seeding_time = static_cast<int>(root.dict_find_int_value("seeding-time-seconds", 0));
+    params.active_time = static_cast<int>(root.dict_find_int_value("downloading-time-seconds", 0));
+    int const max_peers = root.dict_find_int_value("max-peers", -1);
+    params.max_connections = max_peers == 65535 ? -1 : max_peers;
+    auto apply_speed_limit = [&](char const* key, int& target) {
+        if (auto const limit = root.dict_find_dict(key))
+        {
+            if (limit.dict_find_int_value("use-speed-limit", 0) != 0)
+            {
+                target = static_cast<int>(limit.dict_find_int_value("speed-Bps", -1));
+            }
+        }
+    };
+    apply_speed_limit("speed-limit-down", params.download_limit);
+    apply_speed_limit("speed-limit-up", params.upload_limit);
+
+    lt::error_code add_ec;
+    auto const added = engine_.session().add_torrent(std::move(params), add_ec);
+    if (add_ec || !added.is_valid())
+    {
+        return false;
+    }
+    TorrentMeta meta;
+    meta.id = 0; // assigned below
+    lt::torrent_status st = added.status();
+    meta.info_hash = st.info_hashes.get_best();
+    meta.has_info_hash = true;
+    meta.name = root.dict_find_string("name")
+        ? root.dict_find_string("name").string_value().to_string()
+        : added.name();
+    meta.download_dir = destination;
+    meta.added_date = root.dict_find_int_value("added-date", 0);
+    meta.source = "file";
+    meta.torrent_file = torrent_file;
+    int id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        id = next_id_++;
+        meta.id = id;
+        metas_.emplace(id, std::move(meta));
+        ++files_added_;
+    }
+    // Own state from the resume dict (setters take the lock themselves).
+    if (auto const labels = root.dict_find_list("labels"))
+    {
+        std::vector<std::string> parsed;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(labels.list_size()); ++i)
+        {
+            parsed.push_back(labels.list_string_value_at(i).to_string());
+        }
+        set_labels(id, parsed);
+    }
+    set_bandwidth_priority(id, static_cast<int>(root.dict_find_int_value("bandwidth-priority", 0)));
+    set_group(id, root.dict_find_string("group")
+                    ? root.dict_find_string("group").string_value().to_string()
+                    : std::string{});
+    if (auto const ratio = root.dict_find_dict("ratio-limit"))
+    {
+        // Transmission stores ratio-limit as a decimal string.
+        double limit = -1.0;
+        if (auto const value = ratio.dict_find_string("ratio-limit"))
+        {
+            try
+            {
+                limit = std::stod(value.string_value().to_string());
+            }
+            catch (...)
+            {
+            }
+        }
+        set_seed_ratio(id, limit, static_cast<int>(ratio.dict_find_int_value("ratio-mode", 0)));
+    }
+    if (auto const idle = root.dict_find_dict("idle-limit"))
+    {
+        set_seed_idle(id, static_cast<int>(idle.dict_find_int_value("idle-limit", -1)),
+                      static_cast<int>(idle.dict_find_int_value("idle-mode", 0)));
+    }
+    if (auto const limit = root.dict_find_dict("speed-limit-down"))
+    {
+        if (limit.dict_find_int_value("use-speed-limit", 0) != 0)
+        {
+            set_download_limit(id, static_cast<int>(limit.dict_find_int_value("speed-Bps", 0)) / 1024,
+                               true);
+        }
+    }
+    if (auto const limit = root.dict_find_dict("speed-limit-up"))
+    {
+        if (limit.dict_find_int_value("use-speed-limit", 0) != 0)
+        {
+            set_upload_limit(id, static_cast<int>(limit.dict_find_int_value("speed-Bps", 0)) / 1024,
+                             true);
+        }
+    }
+    bool const sequential = root.dict_find_int_value("sequential_download", 0) != 0;
+    if (sequential)
+    {
+        set_sequential_download(id, true);
+        set_sequential_download_from_piece(
+            id, static_cast<int>(root.dict_find_int_value("sequential_download_from_piece", -1)));
+    }
+    if (!paused)
+    {
+        start({id});
+    }
+    return true;
+}
+
 void TorrentStore::restore_resume()
 {
     if (resume_dir_.empty() || !engine_.running())
@@ -2259,29 +2546,49 @@ void TorrentStore::restore_resume()
         }
     }
     std::error_code ec;
-    for (auto const& entry : std::filesystem::directory_iterator(resume_dir_, ec))
-    {
-        if (entry.path().extension() != ".resume" || !entry.is_regular_file())
+    // Hash stems already restored (resume files are named by hash),
+    // so a legacy Transmission config does not double-add torrents
+    // this store already has in its own resume format.
+    std::set<std::string> seen_hashes;
+    auto const lowercased = [](std::string value) {
+        std::transform(value.begin(), value.end(), value.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return value;
+    };
+    auto process_resume_file = [&](std::filesystem::path const& resume_path) {
+        if (resume_path.extension() != ".resume")
         {
-            continue;
+            return;
         }
-        std::ifstream in(entry.path(), std::ios::binary);
+        std::ifstream in(resume_path, std::ios::binary);
         std::vector<char> buf((std::istreambuf_iterator<char>(in)),
                               std::istreambuf_iterator<char>());
         if (buf.empty())
         {
-            continue;
+            return;
         }
         lt::error_code bec;
         lt::bdecode_node root = lt::bdecode(buf, bec);
         if (bec || !root)
         {
-            continue;
+            return;
         }
+        if (root.dict_find_string("destination") && root.dict_find_list("files")
+            && !root.dict_find_string("file-format"))
+        {
+            // Legacy upstream Transmission resume.
+            if (!seen_hashes.insert(lowercased(resume_path.stem().string())).second)
+            {
+                return;
+            }
+            restore_transmission_resume(root, resume_path);
+            return;
+        }
+        seen_hashes.insert(lowercased(resume_path.stem().string()));
         lt::add_torrent_params params = lt::read_resume_data(root, bec);
         if (bec || !(params.info_hashes.has_v1() || params.info_hashes.has_v2()))
         {
-            continue;
+            return;
         }
         params.flags &= ~lt::torrent_flags::auto_managed;
         params.flags &= ~lt::torrent_flags::duplicate_is_error;
@@ -2289,7 +2596,7 @@ void TorrentStore::restore_resume()
         auto const added = engine_.session().add_torrent(std::move(params), add_ec);
         if (add_ec || !added.is_valid())
         {
-            continue;
+            return;
         }
         // Register meta (info_hashes were moved into add_torrent;
         // recover the hash via status). The sidecar below supplies
@@ -2376,6 +2683,32 @@ void TorrentStore::restore_resume()
         if (!bool(st.flags & lt::torrent_flags::paused))
         {
             start({id});
+        }
+    };
+    for (auto const& entry : std::filesystem::directory_iterator(resume_dir_, ec))
+    {
+        if (entry.is_regular_file())
+        {
+            process_resume_file(entry.path());
+        }
+    }
+    // Adopt a legacy upstream config next to this one (e.g.
+    // ~/.config/transmission-daemon when this store lives in
+    // ~/.config/transmission-lt/resume) on first start.
+    std::filesystem::path const config_dir = resume_dir_.parent_path();
+    if (!config_dir.filename().empty() && config_dir.filename() != "transmission-daemon")
+    {
+        std::filesystem::path const legacy = config_dir.parent_path()
+            / "transmission-daemon" / "resume";
+        if (std::filesystem::is_directory(legacy))
+        {
+            for (auto const& entry : std::filesystem::directory_iterator(legacy, ec))
+            {
+                if (entry.is_regular_file())
+                {
+                    process_resume_file(entry.path());
+                }
+            }
         }
     }
 }

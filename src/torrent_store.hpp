@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include <libtorrent/bdecode.hpp>
 #include <libtorrent/sha1_hash.hpp>
 #include <libtorrent/torrent_handle.hpp>
 
@@ -251,8 +252,16 @@ public:
     void save_resume_all();
     // Re-adds torrents from *.resume + torrents.json sidecar, restoring
     // own state and paused/queue state. No-op without a resume_dir.
-    // Call after engine.start().
+    // Call after engine.start(). Also reads legacy Transmission
+    // resume files (destination/files/progress format) next to
+    // torrents/*.torrent, so a fresh lt config adopts an existing
+    // ~/.config/transmission-daemon without an import pass.
     void restore_resume();
+    // One legacy Transmission-format .resume (progress bitfields,
+    // dnd/priority, limits, ratio/idle, paused, destination).
+    // Returns false when unusable (no .torrent, bad metainfo).
+    bool restore_transmission_resume(libtorrent::bdecode_node const& root,
+                                     std::filesystem::path const& resume_path);
     // Blocklist: parse a Transmission blocklist text file, apply it
     // via session::set_ip_filter(), return the range count (0 on
     // error). update_blocklist() loads settings.blocklist_url
