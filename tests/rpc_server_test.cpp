@@ -265,7 +265,10 @@ int add_magnet_paused(int port, std::string const& session_id, std::string const
                         + "&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce";
     auto args = rpc_call(port, session_id, "torrent-add",
                          {{"magnet-link", magnet}, {"paused", true}});
-    assert(args["torrent-added"] == true);
+    assert(args["torrent-added"].is_object());
+    assert(args["torrent-added"]["id"].get<int>() > 0);
+    assert(args["torrent-added"]["hashString"].get<std::string>() == hash_hex);
+    assert(args["torrent-added"]["name"].get<std::string>() == decoded_name);
     auto const torrents = get_all_torrents(port, session_id, {"id", "name"});
     auto const found = find_torrent_by_name(torrents, decoded_name);
     return found["id"].get<int>();
@@ -311,7 +314,19 @@ void test_rpc_round_trip()
                                         {"arguments", {{"magnet-link", magnet}, {"paused", true}}}});
     assert(resp.status == 200);
     doc = nlohmann::json::parse(resp.body);
-    assert(doc["arguments"]["torrent-added"] == true);
+    assert(doc["arguments"]["torrent-added"].is_object());
+    assert(doc["arguments"]["torrent-added"]["id"] == 1);
+    assert(doc["arguments"]["torrent-added"]["hashString"]
+           == "0123456789ABCDEF0123456789ABCDEF01234567");
+    assert(doc["arguments"]["torrent-added"]["name"] == "Test Release");
+
+    // Same magnet again -> torrent-duplicate with the same id.
+    resp = http_post(port, session_id, {{"method", "torrent-add"},
+                                        {"arguments", {{"magnet-link", magnet}, {"paused", true}}}});
+    assert(resp.status == 200);
+    doc = nlohmann::json::parse(resp.body);
+    assert(doc["arguments"]["torrent-duplicate"].is_object());
+    assert(doc["arguments"]["torrent-duplicate"]["id"] == 1);
 
     resp = http_post(port, session_id, {{"method", "torrent-get"},
                                         {"arguments", {{"ids", "all"}, {"fields", nlohmann::json::array({"id", "name", "infoHash", "status"})}}}});
@@ -400,7 +415,8 @@ void test_m3()
         std::string_view(reinterpret_cast<char const*>(metainfo.data()), metainfo.size()));
     auto added = rpc_call(port, session_id, "torrent-add",
                           {{"metainfo", encoded}, {"paused", true}});
-    assert(added["torrent-added"] == true);
+    assert(added["torrent-added"].is_object());
+    assert(added["torrent-added"]["name"] == "m3-source");
     auto const torrents = get_all_torrents(port, session_id, {"id", "name"});
     auto const found = find_torrent_by_name(torrents, "m3-source");
     int const real_id = found["id"].get<int>();

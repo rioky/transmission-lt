@@ -187,12 +187,25 @@ void TorrentStore::set_settings(Settings const& settings)
     settings_ = settings;
 }
 
-std::optional<int> TorrentStore::add_metainfo(std::vector<char> const& metainfo, bool paused,
-                                              std::optional<std::filesystem::path> save_path)
+std::optional<int> TorrentStore::existing_id_for_hash(libtorrent::sha1_hash const& hash) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto const& entry : metas_)
+    {
+        if (entry.second.has_info_hash && entry.second.info_hash == hash)
+        {
+            return entry.first;
+        }
+    }
+    return std::nullopt;
+}
+
+AddOutcome TorrentStore::add_metainfo(std::vector<char> const& metainfo, bool paused,
+                                     std::optional<std::filesystem::path> save_path)
 {
     if (metainfo.empty() || metainfo.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     {
-        return std::nullopt;
+        return AddOutcome{};
     }
 
     // Parse first, before touching the session or reserving an id:
@@ -202,7 +215,7 @@ std::optional<int> TorrentStore::add_metainfo(std::vector<char> const& metainfo,
     lt::torrent_info ti(metainfo.data(), static_cast<int>(metainfo.size()), ec);
     if (ec || !ti.is_valid())
     {
-        return std::nullopt;
+        return AddOutcome{};
     }
 
     // info_hash() is info_hashes().get_best(): the v1 hash, or the
@@ -223,7 +236,7 @@ std::optional<int> TorrentStore::add_metainfo(std::vector<char> const& metainfo,
 
     if (has_info_hash && engine_.session().find_torrent(info_hash).is_valid())
     {
-        return std::nullopt; // duplicate: already in the session
+        return AddOutcome{existing_id_for_hash(info_hash), true}; // duplicate
     }
 
     int id = 0;
@@ -241,7 +254,7 @@ std::optional<int> TorrentStore::add_metainfo(std::vector<char> const& metainfo,
     auto const added = engine_.session().add_torrent(std::move(params), add_ec);
     if (add_ec || !added.is_valid())
     {
-        return std::nullopt;
+        return AddOutcome{};
     }
 
     TorrentMeta meta;
@@ -254,30 +267,32 @@ std::optional<int> TorrentStore::add_metainfo(std::vector<char> const& metainfo,
     meta.queue_position = 0;
     bool const seed_queue = handle_is_seeding(added);
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    // A concurrent add of the same torrent may have won the race
-    // between the find_torrent() check above and add_torrent().
-    if (has_info_hash)
     {
-        for (auto const& entry : metas_)
+        std::lock_guard<std::mutex> lock(mutex_);
+        // A concurrent add of the same torrent may have won the race
+        // between the find_torrent() check above and add_torrent().
+        if (has_info_hash)
         {
-            if (entry.second.has_info_hash && entry.second.info_hash == info_hash)
+            for (auto const& entry : metas_)
             {
-                return std::nullopt; // already registered
+                if (entry.second.has_info_hash && entry.second.info_hash == info_hash)
+                {
+                    return AddOutcome{entry.first, true}; // already registered
+                }
             }
         }
+        metas_.emplace(id, std::move(meta));
+        ++files_added_;
+        if (!paused)
+        {
+            enqueue_locked(id, seed_queue);
+        }
     }
-    metas_.emplace(id, std::move(meta));
-    ++files_added_;
-    if (!paused)
-    {
-        enqueue_locked(id, seed_queue);
-    }
-    return id;
+    return AddOutcome{id, false};
 }
 
-std::optional<int> TorrentStore::add_magnet(std::string const& magnet_uri, bool paused,
-                                            std::optional<std::filesystem::path> save_path)
+AddOutcome TorrentStore::add_magnet(std::string const& magnet_uri, bool paused,
+                                     std::optional<std::filesystem::path> save_path)
 {
     // parse_magnet_uri() handles xt=urn:btih: in both hex (40 chars,
     // via aux::from_hex) and base32 (32 chars), plus urn:btmh: v2
@@ -287,13 +302,13 @@ std::optional<int> TorrentStore::add_magnet(std::string const& magnet_uri, bool 
     lt::add_torrent_params params = lt::parse_magnet_uri(magnet_uri, ec);
     if (ec && !params.info_hashes.has_v1() && !params.info_hashes.has_v2())
     {
-        return std::nullopt; // e.g. missing or unparseable xt
+        return AddOutcome{}; // e.g. missing or unparseable xt
     }
 
     bool const has_info_hash = params.info_hashes.has_v1() || params.info_hashes.has_v2();
     if (!has_info_hash)
     {
-        return std::nullopt;
+        return AddOutcome{};
     }
     lt::sha1_hash const info_hash = params.info_hashes.get_best();
     std::string const name = params.name; // dn=, empty if absent
@@ -308,7 +323,7 @@ std::optional<int> TorrentStore::add_magnet(std::string const& magnet_uri, bool 
 
     if (engine_.session().find_torrent(info_hash).is_valid())
     {
-        return std::nullopt; // duplicate: already in the session
+        return AddOutcome{existing_id_for_hash(info_hash), true}; // duplicate
     }
 
     int id = 0;
@@ -329,7 +344,7 @@ std::optional<int> TorrentStore::add_magnet(std::string const& magnet_uri, bool 
     auto const added = engine_.session().add_torrent(std::move(params), add_ec);
     if (add_ec || !added.is_valid())
     {
-        return std::nullopt;
+        return AddOutcome{};
     }
 
     TorrentMeta meta;
@@ -342,44 +357,46 @@ std::optional<int> TorrentStore::add_magnet(std::string const& magnet_uri, bool 
     meta.queue_position = 0;
     bool const seed_queue = handle_is_seeding(added);
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto const& entry : metas_)
     {
-        if (entry.second.has_info_hash && entry.second.info_hash == info_hash)
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto const& entry : metas_)
         {
-            return std::nullopt; // concurrent add won the race
+            if (entry.second.has_info_hash && entry.second.info_hash == info_hash)
+            {
+                return AddOutcome{entry.first, true}; // concurrent add won the race
+            }
+        }
+        metas_.emplace(id, std::move(meta));
+        ++files_added_;
+        if (!paused)
+        {
+            enqueue_locked(id, seed_queue);
         }
     }
-    metas_.emplace(id, std::move(meta));
-    ++files_added_;
-    if (!paused)
-    {
-        enqueue_locked(id, seed_queue);
-    }
-    return id;
+    return AddOutcome{id, false};
 }
 
-std::optional<int> TorrentStore::add_file(std::filesystem::path const& torrent_file, bool paused,
-                                         std::optional<std::filesystem::path> save_path)
+AddOutcome TorrentStore::add_file(std::filesystem::path const& torrent_file, bool paused,
+                                  std::optional<std::filesystem::path> save_path)
 {
     std::error_code ec;
     auto const size = std::filesystem::file_size(torrent_file, ec);
     if (ec || size == 0
         || size > static_cast<std::uintmax_t>(std::numeric_limits<int>::max()))
     {
-        return std::nullopt;
+        return AddOutcome{};
     }
 
     std::ifstream in(torrent_file, std::ios::binary);
     if (!in)
     {
-        return std::nullopt;
+        return AddOutcome{};
     }
     std::vector<char> metainfo(static_cast<std::size_t>(size));
     in.read(metainfo.data(), static_cast<std::streamsize>(size));
     if (in.gcount() != static_cast<std::streamsize>(size))
     {
-        return std::nullopt;
+        return AddOutcome{};
     }
     return add_metainfo(metainfo, paused, save_path);
 }

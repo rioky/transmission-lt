@@ -404,6 +404,23 @@ std::string lowercased(std::string value)
     return value;
 }
 
+// Uppercase hex of a binary sha1_hash (sha1_hash::to_string() returns
+// the 20 raw bytes, not hex) — the spelling Transmission uses for
+// infoHash / hashString.
+std::string hash_string_hex(libtorrent::sha1_hash const& hash)
+{
+    static constexpr char digits[] = "0123456789ABCDEF";
+    std::string const binary = hash.to_string();
+    std::string out;
+    out.reserve(binary.size() * 2);
+    for (unsigned char byte : binary)
+    {
+        out.push_back(digits[byte >> 4]);
+        out.push_back(digits[byte & 0x0f]);
+    }
+    return out;
+}
+
 // Resolves one ids element: an integer id, or a string — either an
 // info-hash (case-insensitive, optionally "urn:btih:..." prefixed)
 // or a numeric id in string form.
@@ -875,11 +892,11 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         }
 
         // Magnet wins if both metainfo and magnet-link are present.
-        std::optional<int> added;
+        std::optional<AddOutcome> outcome;
         if (auto const magnet = get_string_arg(arguments, "magnet-link");
             magnet.has_value() && !magnet->empty())
         {
-            added = store_.add_magnet(*magnet, paused, download_dir);
+            outcome = store_.add_magnet(*magnet, paused, download_dir);
         }
         else if (auto const metainfo = get_string_arg(arguments, "metainfo");
                  metainfo.has_value())
@@ -887,27 +904,37 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             std::vector<char> bytes = decode_base64(*metainfo);
             if (!bytes.empty())
             {
-                added = store_.add_metainfo(bytes, paused, download_dir);
+                outcome = store_.add_metainfo(bytes, paused, download_dir);
             }
         }
         else if (auto const filename = get_string_arg(arguments, "filename");
                  filename.has_value() && filename->starts_with("magnet:"))
         {
-            added = store_.add_magnet(*filename, paused, download_dir);
+            outcome = store_.add_magnet(*filename, paused, download_dir);
         }
         else
         {
             return nlohmann::json{{"torrent-added", false}};
         }
-        if (!added.has_value())
+        if (!outcome.has_value() || !outcome->id.has_value())
         {
-            return nlohmann::json{{"torrent-duplicate", true}};
+            return nlohmann::json{{"torrent-added", false}};
         }
-        if (!labels.empty())
+        if (!outcome->duplicate && !labels.empty())
         {
-            store_.set_labels(*added, labels);
+            store_.set_labels(*outcome->id, labels);
         }
-        return nlohmann::json{{"torrent-added", true}};
+        // Upstream shape: {"torrent-added": {"hashString", "id",
+        // "name"}} or {"torrent-duplicate": {...}} (not a bare bool).
+        auto const meta = store_.meta(*outcome->id);
+        nlohmann::json const entry = {
+            {"hashString", meta.has_value() && meta->has_info_hash
+                               ? hash_string_hex(meta->info_hash) : ""},
+            {"id", *outcome->id},
+            {"name", meta.has_value() ? meta->name : ""},
+        };
+        return nlohmann::json{{outcome->duplicate ? "torrent-duplicate" : "torrent-added",
+                               entry}};
     }
 
     if (normalized == "torrent-start")

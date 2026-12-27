@@ -92,17 +92,26 @@ struct TorrentMeta
 // set_settings() only affects torrents added afterwards; it does not
 // re-apply session-wide settings (Engine::apply_settings() does
 // that) nor retroactively change existing per-torrent limits.
+// Result of an add: `id` is the new (or, when duplicate, the
+// existing) torrent's id; `duplicate` marks the latter. `id` is
+// nullopt only when nothing was added and nothing matched.
+struct AddOutcome
+{
+    std::optional<int> id;
+    bool duplicate = false;
+};
+
 class TorrentStore
 {
 public:
     TorrentStore(Engine& engine, Settings const& settings);
     void set_settings(Settings const& settings);
-    std::optional<int> add_metainfo(std::vector<char> const& metainfo, bool paused,
-                                    std::optional<std::filesystem::path> save_path);
-    std::optional<int> add_magnet(std::string const& magnet_uri, bool paused,
-                                  std::optional<std::filesystem::path> save_path);
-    std::optional<int> add_file(std::filesystem::path const& torrent_file, bool paused,
-                                std::optional<std::filesystem::path> save_path);
+    AddOutcome add_metainfo(std::vector<char> const& metainfo, bool paused,
+                            std::optional<std::filesystem::path> save_path);
+    AddOutcome add_magnet(std::string const& magnet_uri, bool paused,
+                           std::optional<std::filesystem::path> save_path);
+    AddOutcome add_file(std::filesystem::path const& torrent_file, bool paused,
+                        std::optional<std::filesystem::path> save_path);
     std::vector<TorrentMeta> metas() const;              // copies, sorted by id
     std::optional<TorrentMeta> meta(int id) const;
     std::optional<libtorrent::torrent_handle> handle(int id) const;
@@ -160,6 +169,8 @@ private:
     void dequeue_locked(int id);
     void move_to_front_locked(int id, bool seed_queue);
     void move_to_end_locked(int id, bool seed_queue);
+    // Id of the registered torrent with this info hash, if any.
+    std::optional<int> existing_id_for_hash(libtorrent::sha1_hash const& hash) const;
     // Whether the handle's torrent is complete/seeding (seed queue
     // vs download queue decision for start/start_now).
     static bool handle_is_seeding(libtorrent::torrent_handle const& found);
