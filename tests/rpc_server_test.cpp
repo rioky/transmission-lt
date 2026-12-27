@@ -1,10 +1,17 @@
+#include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <fstream>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <thread>
 
 #include <nlohmann/json.hpp>
+
+#include <libtorrent/create_torrent.hpp>
+#include <libtorrent/error_code.hpp>
+#include <libtorrent/file_storage.hpp>
 
 #include "engine.hpp"
 #include "rpc_server.hpp"
@@ -71,13 +78,11 @@ RawResponse http_post(int port, std::string const& session_id, nlohmann::json co
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<unsigned short>(port));
-    // Not inside assert(): NDEBUG drops it and the address would
     // stay 0.0.0.0, making every connect fail with 10049.
     int const pton_rc = inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     assert(pton_rc == 1);
     int timeout_ms = 5000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char const*>(&timeout_ms), sizeof(timeout_ms));
-    // Real statements, not inside assert(): NDEBUG drops them.
     auto const conn_rc = ::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
     assert(conn_rc == 0);
     auto const send_rc = ::send(sock, request.data(), static_cast<int>(request.size()), 0);
@@ -96,7 +101,6 @@ RawResponse http_post(int port, std::string const& session_id, nlohmann::json co
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<unsigned short>(port));
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    // Real statements, not inside assert(): NDEBUG drops them.
     auto const conn_rc = connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
     assert(conn_rc == 0);
     auto const send_rc = send(sock, request.data(), request.size(), 0);
@@ -140,6 +144,131 @@ RawResponse http_post(int port, std::string const& session_id, nlohmann::json co
     }
     out.body = raw.substr(head_end + 4);
     return out;
+}
+
+// --- M3 helpers -----------------------------------------------------------
+
+nlohmann::json rpc_call(int port, std::string const& session_id,
+                        std::string const& method, nlohmann::json const& arguments)
+{
+    auto resp = http_post(port, session_id, {{"method", method}, {"arguments", arguments}});
+    assert(resp.status == 200);
+    auto doc = nlohmann::json::parse(resp.body);
+    assert(doc["result"] == "success");
+    return doc["arguments"];
+}
+
+nlohmann::json get_torrent(int port, std::string const& session_id, int id,
+                           std::vector<std::string> const& fields)
+{
+    auto args = rpc_call(port, session_id, "torrent-get",
+                         {{"ids", nlohmann::json::array({id})},
+                          {"fields", nlohmann::json(fields)}});
+    assert(args["torrents"].is_array());
+    assert(args["torrents"].size() == 1);
+    return args["torrents"][0];
+}
+
+nlohmann::json get_all_torrents(int port, std::string const& session_id,
+                                std::vector<std::string> const& fields)
+{
+    auto args = rpc_call(port, session_id, "torrent-get",
+                         {{"ids", "all"}, {"fields", nlohmann::json(fields)}});
+    assert(args["torrents"].is_array());
+    return args["torrents"];
+}
+
+nlohmann::json find_torrent_by_name(nlohmann::json const& torrents, std::string const& name)
+{
+    for (auto const& torrent : torrents)
+    {
+        if (torrent.value("name", std::string{}) == name)
+        {
+            return torrent;
+        }
+    }
+    std::cerr << "torrent not found: " << name << "\n";
+    std::exit(1);
+}
+
+std::string encode_base64(std::string_view bytes)
+{
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (std::size_t i = 0; i < bytes.size(); i += 3)
+    {
+        int const remaining = static_cast<int>(std::min<std::size_t>(3, bytes.size() - i));
+        std::uint32_t const triple = (static_cast<std::uint32_t>(
+                                          static_cast<unsigned char>(bytes[i])) << 16)
+            | (remaining > 1 ? static_cast<std::uint32_t>(
+                                   static_cast<unsigned char>(bytes[i + 1])) << 8
+                             : 0)
+            | (remaining > 2 ? static_cast<std::uint32_t>(
+                                   static_cast<unsigned char>(bytes[i + 2]))
+                             : 0);
+        out.push_back(alphabet[(triple >> 18) & 0x3f]);
+        out.push_back(alphabet[(triple >> 12) & 0x3f]);
+        out.push_back(remaining > 1 ? alphabet[(triple >> 6) & 0x3f] : '=');
+        out.push_back(remaining > 2 ? alphabet[triple & 0x3f] : '=');
+    }
+    return out;
+}
+
+std::vector<char> make_two_file_metainfo()
+{
+    auto const source_dir = std::filesystem::temp_directory_path() / "m3-source";
+    std::filesystem::remove_all(source_dir);
+    std::filesystem::create_directories(source_dir);
+    for (auto const& [name, size] : {std::pair<std::string, std::size_t>{"file1.bin", 20000},
+                                     std::pair<std::string, std::size_t>{"file2.bin", 30000}})
+    {
+        std::ofstream out(source_dir / name, std::ios::binary);
+        assert(out);
+        std::string data(size, '\0');
+        for (std::size_t i = 0; i < data.size(); ++i)
+        {
+            data[i] = static_cast<char>('A' + (i % 26));
+        }
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+    libtorrent::file_storage fs;
+    libtorrent::add_files(fs, source_dir.string(), libtorrent::create_torrent::v1_only);
+    assert(fs.num_files() == 2);
+    libtorrent::create_torrent torrent(fs, 16384, libtorrent::create_torrent::v1_only);
+    torrent.add_tracker("udp://tracker.example:1337/announce", 0);
+    torrent.add_tracker("http://backup.example/announce", 1);
+    torrent.set_creator("transmission-lt test");
+    libtorrent::error_code ec;
+    libtorrent::set_piece_hashes(torrent, std::filesystem::temp_directory_path().string(), ec);
+    assert(!ec);
+    auto buf = torrent.generate_buf();
+    assert(!buf.empty());
+    std::filesystem::remove_all(source_dir);
+    return buf;
+}
+
+int add_magnet_paused(int port, std::string const& session_id, std::string const& hash_hex,
+                      std::string const& display_name)
+{
+    // display_name uses '+' for spaces in the magnet dn=; the
+    // decoded torrent name uses real spaces.
+    std::string const decoded_name = [&] {
+        std::string out;
+        for (char c : display_name)
+        {
+            out.push_back(c == '+' ? ' ' : c);
+        }
+        return out;
+    }();
+    auto const magnet = "magnet:?xt=urn:btih:" + hash_hex + "&dn=" + display_name
+                        + "&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce";
+    auto args = rpc_call(port, session_id, "torrent-add",
+                         {{"magnet-link", magnet}, {"paused", true}});
+    assert(args["torrent-added"] == true);
+    auto const torrents = get_all_torrents(port, session_id, {"id", "name"});
+    auto const found = find_torrent_by_name(torrents, decoded_name);
+    return found["id"].get<int>();
 }
 
 void test_rpc_round_trip()
@@ -211,6 +340,277 @@ void test_rpc_round_trip()
     std::cout << "rpc round-trip OK\n";
 }
 
+void test_m3()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m3-cfg";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m3-test";
+    std::filesystem::remove_all(config_dir);
+    std::filesystem::remove_all(download_dir);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    assert(port > 0);
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+
+    // --- magnet: nested fields exist, trackers from tr= --------------
+    int const magnet_id = add_magnet_paused(
+        port, session_id, "1111111111111111111111111111111111111111", "M3+Magnet");
+    auto torrent = get_torrent(port, session_id, magnet_id,
+                               {"peers", "trackers", "tracker_stats", "tracker_list", "files",
+                                "file_stats", "priorities", "wanted", "bytes_completed",
+                                "file_count", "peers_from"});
+    assert(torrent["peers"].is_array());
+    assert(torrent["files"].is_array());
+    assert(torrent["file_stats"].is_array());
+    assert(torrent["priorities"].is_array());
+    assert(torrent["wanted"].is_array());
+    assert(torrent["bytes_completed"].is_array());
+    assert(torrent["trackers"].is_array());
+    assert(!torrent["trackers"].empty());
+    assert(torrent["trackers"][0]["announce"] == "udp://tracker.example:1337/announce");
+    assert(torrent["trackers"][0].contains("id"));
+    assert(torrent["trackers"][0].contains("tier"));
+    assert(torrent["trackers"][0].contains("scrape"));
+    assert(torrent["trackers"][0].contains("sitename"));
+    assert(torrent["tracker_stats"].is_array());
+    assert(!torrent["tracker_stats"].empty());
+    assert(torrent["tracker_stats"][0]["announce"] == "udp://tracker.example:1337/announce");
+    assert(torrent["tracker_stats"][0].contains("announce_state"));
+    assert(torrent["tracker_stats"][0].contains("next_announce_time"));
+    assert(torrent["tracker_stats"][0].contains("seeder_count"));
+    assert(torrent["tracker_list"].is_string());
+    assert(torrent["tracker_list"].get<std::string>().find("udp://tracker.example:1337/announce")
+           != std::string::npos);
+    assert(torrent["peers_from"].is_object());
+    assert(torrent["peers_from"].contains("from_tracker"));
+
+    // --- real metainfo: files / priorities / torrent-set round trip --
+    auto const metainfo = make_two_file_metainfo();
+    std::string const encoded = encode_base64(
+        std::string_view(reinterpret_cast<char const*>(metainfo.data()), metainfo.size()));
+    auto added = rpc_call(port, session_id, "torrent-add",
+                          {{"metainfo", encoded}, {"paused", true}});
+    assert(added["torrent-added"] == true);
+    auto const torrents = get_all_torrents(port, session_id, {"id", "name"});
+    auto const found = find_torrent_by_name(torrents, "m3-source");
+    int const real_id = found["id"].get<int>();
+
+    torrent = get_torrent(port, session_id, real_id,
+                          {"files", "file_stats", "priorities", "wanted", "bytes_completed",
+                           "file_count", "trackers", "tracker_stats", "tracker_list"});
+    assert(torrent["file_count"] == 2);
+    assert(torrent["files"].is_array());
+    assert(torrent["files"].size() == 2);
+    assert(torrent["files"][0]["name"].get<std::string>().find("file1.bin") != std::string::npos);
+    assert(torrent["files"][0]["length"] == 20000);
+    assert(torrent["files"][1]["length"] == 30000);
+    assert(torrent["files"][0].contains("begin_piece"));
+    assert(torrent["files"][0].contains("end_piece"));
+    assert(torrent["files"][0]["begin_piece"] <= torrent["files"][0]["end_piece"]);
+    assert(torrent["file_stats"].size() == 2);
+    assert(torrent["file_stats"][0].contains("wanted"));
+    assert(torrent["file_stats"][0].contains("priority"));
+    assert(torrent["file_stats"][0].contains("bytes_completed"));
+    assert(torrent["priorities"].is_array());
+    assert(torrent["priorities"].size() == 2);
+    assert(torrent["wanted"].size() == 2);
+    assert(torrent["bytes_completed"].size() == 2);
+    assert(torrent["trackers"].size() == 2);
+    assert(torrent["tracker_stats"].size() == 2);
+    assert(torrent["tracker_stats"][0]["announce"] == "udp://tracker.example:1337/announce");
+    assert(torrent["tracker_stats"][1]["tier"] == 1);
+
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"download-limit", 100}, {"download-limited", true},
+              {"upload-limit", 200}, {"upload-limited", true},
+              {"peer-limit", 7}, {"bandwidth_priority", 1},
+              {"honors-session-limits", false},
+              {"seed-ratio-limit", 3.5}, {"seed-ratio-mode", 2},
+              {"seed-idle-limit", 45}, {"seed-idle-mode", 2},
+              {"group", "test-group"}, {"labels", nlohmann::json::array({"m3"})},
+              {"sequential-download", true}});
+    torrent = get_torrent(port, session_id, real_id,
+                          {"download_limit", "download_limited", "upload_limit",
+                           "upload_limited", "peer_limit", "bandwidth_priority",
+                           "honors_session_limits", "seed_ratio_limit",
+                           "seed_ratio_mode", "seed_idle_limit", "seed_idle_mode",
+                           "group", "labels", "sequential_download"});
+    assert(torrent["download_limit"] == 100);
+    assert(torrent["download_limited"] == true);
+    assert(torrent["upload_limit"] == 200);
+    assert(torrent["upload_limited"] == true);
+    assert(torrent["peer_limit"] == 7);
+    assert(torrent["bandwidth_priority"] == 1);
+    assert(torrent["honors_session_limits"] == false);
+    assert(torrent["seed_ratio_limit"] == 3.5);
+    assert(torrent["seed_ratio_mode"] == 2);
+    assert(torrent["seed_idle_limit"] == 45);
+    assert(torrent["seed_idle_mode"] == 2);
+    assert(torrent["group"] == "test-group");
+    assert(torrent["labels"] == nlohmann::json::array({"m3"}));
+    assert(torrent["sequential_download"] == true);
+
+    // File priorities / wanted via array forms.
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"priority-high", nlohmann::json::array({0})},
+              {"priority-low", nlohmann::json::array({1})}});
+    torrent = get_torrent(port, session_id, real_id, {"priorities", "wanted"});
+    assert(torrent["priorities"] == nlohmann::json::array({1, -1}));
+    assert(torrent["wanted"] == nlohmann::json::array({true, true}));
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"files-unwanted", nlohmann::json::array({1})}});
+    torrent = get_torrent(port, session_id, real_id, {"priorities", "wanted", "file_stats"});
+    assert(torrent["wanted"] == nlohmann::json::array({true, false}));
+    assert(torrent["file_stats"][1]["wanted"] == false);
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"files-wanted", nlohmann::json::array({1})},
+              {"priority-normal", nlohmann::json::array({0})}});
+    torrent = get_torrent(port, session_id, real_id, {"priorities", "wanted"});
+    assert(torrent["wanted"] == nlohmann::json::array({true, true}));
+    assert(torrent["priorities"][0] == 0);
+    // Legacy maps.
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"priority", nlohmann::json{{"0", 1}}},
+              {"wanted", nlohmann::json{{"0", false}}}});
+    torrent = get_torrent(port, session_id, real_id, {"priorities", "wanted"});
+    assert(torrent["priorities"][0] == 1);
+    assert(torrent["wanted"][0] == false);
+
+    // Trackers: tiered list, then add / replace / remove.
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"tracker-list", "udp://tier0.example/announce\n\nhttp://tier1.example/announce\n"}});
+    torrent = get_torrent(port, session_id, real_id, {"trackers", "tracker_list"});
+    assert(torrent["trackers"].size() == 2);
+    assert(torrent["trackers"][0]["announce"] == "udp://tier0.example/announce");
+    assert(torrent["trackers"][1]["tier"] == 1);
+    assert(torrent["tracker_list"].get<std::string>().find("\n\n") != std::string::npos);
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"tracker-add", "http://added.example/announce"}});
+    torrent = get_torrent(port, session_id, real_id, {"trackers"});
+    bool const has_added = std::any_of(
+        torrent["trackers"].begin(), torrent["trackers"].end(), [](auto const& t) {
+            return t.value("announce", std::string{}) == "http://added.example/announce";
+        });
+    assert(has_added);
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"tracker-remove", "http://added.example/announce"}});
+    torrent = get_torrent(port, session_id, real_id, {"trackers"});
+    bool const still_added = std::any_of(
+        torrent["trackers"].begin(), torrent["trackers"].end(), [](auto const& t) {
+            return t.value("announce", std::string{}) == "http://added.example/announce";
+        });
+    assert(!still_added);
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"tracker-replace", nlohmann::json::array(
+                  {"udp://tier0.example/announce", "udp://replaced.example/announce"})}});
+    torrent = get_torrent(port, session_id, real_id, {"trackers"});
+    bool const has_replaced = std::any_of(
+        torrent["trackers"].begin(), torrent["trackers"].end(), [](auto const& t) {
+            return t.value("announce", std::string{}) == "udp://replaced.example/announce";
+        });
+    assert(has_replaced);
+
+    // Reannounce and rename (fire-and-forget).
+    rpc_call(port, session_id, "torrent-reannounce",
+             {{"ids", nlohmann::json::array({real_id})}});
+    torrent = get_torrent(port, session_id, real_id, {"files"});
+    assert(!torrent["files"].empty());
+    auto const file_path = torrent["files"][0]["name"].get<std::string>();
+    auto renamed = rpc_call(port, session_id, "torrent-rename-path",
+                            {{"ids", nlohmann::json::array({real_id})},
+                             {"path", file_path}, {"name", "renamed.bin"}});
+    assert(renamed["id"] == real_id);
+    assert(renamed["path"] == file_path);
+    assert(renamed["name"] == "renamed.bin");
+
+    // --- queues -------------------------------------------------------
+    int const q1 = add_magnet_paused(port, session_id,
+        "2222222222222222222222222222222222222222", "Queue+One");
+    int const q2 = add_magnet_paused(port, session_id,
+        "3333333333333333333333333333333333333333", "Queue+Two");
+    int const q3 = add_magnet_paused(port, session_id,
+        "4444444444444444444444444444444444444444", "Queue+Three");
+    rpc_call(port, session_id, "torrent-start",
+             {{"ids", nlohmann::json::array({q1, q2, q3})}});
+    auto queue_position = [&](int id) {
+        return get_torrent(port, session_id, id, {"queue_position", "status"})["queue_position"]
+            .get<int>();
+    };
+    assert(queue_position(q1) == 0);
+    assert(queue_position(q2) == 1);
+    assert(queue_position(q3) == 2);
+    assert(get_torrent(port, session_id, q1, {"status"})["status"] == 4);
+    rpc_call(port, session_id, "queue-move-up",
+             {{"ids", nlohmann::json::array({q3})}});
+    assert(queue_position(q1) == 0);
+    assert(queue_position(q3) == 1);
+    assert(queue_position(q2) == 2);
+    rpc_call(port, session_id, "queue-move-down",
+             {{"ids", nlohmann::json::array({q1})}});
+    assert(queue_position(q3) == 0);
+    assert(queue_position(q1) == 1);
+    assert(queue_position(q2) == 2);
+    rpc_call(port, session_id, "queue-move-top",
+             {{"ids", nlohmann::json::array({q2})}});
+    assert(queue_position(q2) == 0);
+    assert(queue_position(q3) == 1);
+    assert(queue_position(q1) == 2);
+    rpc_call(port, session_id, "queue-move-bottom",
+             {{"ids", nlohmann::json::array({q2})}});
+    assert(queue_position(q3) == 0);
+    assert(queue_position(q1) == 1);
+    assert(queue_position(q2) == 2);
+    rpc_call(port, session_id, "torrent-start-now",
+             {{"ids", nlohmann::json::array({q2})}});
+    assert(queue_position(q2) == 0);
+    assert(queue_position(q3) == 1);
+    assert(queue_position(q1) == 2);
+    // With a queue size of 1, only the front is active.
+    rpc_call(port, session_id, "session-set",
+             {{"download-queue-enabled", true}, {"download-queue-size", 1}});
+    assert(get_torrent(port, session_id, q2, {"status"})["status"] == 4);
+    assert(get_torrent(port, session_id, q3, {"status"})["status"] == 3);
+    rpc_call(port, session_id, "session-set",
+             {{"download-queue-size", 5}});
+    rpc_call(port, session_id, "torrent-stop",
+             {{"ids", nlohmann::json::array({q2})}});
+    assert(get_torrent(port, session_id, q2, {"status"})["status"] == 0);
+
+    // --- session-stats --------------------------------------------------
+    auto stats = rpc_call(port, session_id, "session-stats", nlohmann::json::object());
+    assert(stats["torrent_count"].get<std::int64_t>() >= 5);
+    assert(stats["current_stats"]["files_added"].get<std::int64_t>() >= 5);
+    assert(stats["current_stats"]["session_count"] == 1);
+    assert(stats["current_stats"].contains("seconds_active"));
+    assert(stats["cumulative_stats"]["files_added"]
+           == stats["current_stats"]["files_added"]);
+
+    server.stop();
+    engine.stop();
+    std::filesystem::remove_all(config_dir);
+    std::filesystem::remove_all(download_dir);
+    std::cout << "m3 OK\n";
+}
+
 } // namespace
 
 int main()
@@ -224,6 +624,7 @@ int main()
     }
 #endif
     test_rpc_round_trip();
+    test_m3();
 #if defined(_WIN32)
     WSACleanup();
 #endif

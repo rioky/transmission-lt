@@ -116,6 +116,46 @@ std::vector<std::string> get_string_vector_arg(nlohmann::json const& args, std::
     return out;
 }
 
+// Integer index array (file indices). Empty when absent / not an array;
+// callers treat empty as "all files", per the torrent-set spec.
+std::vector<int> get_int_vector_arg(nlohmann::json const& args, std::string const& key)
+{
+    std::vector<int> out;
+    if (auto const* value = arg_find(args, key); value != nullptr && value->is_array())
+    {
+        for (auto const& element : *value)
+        {
+            if (element.is_number_integer() || element.is_number_unsigned())
+            {
+                out.push_back(static_cast<int>(element.get<std::int64_t>()));
+            }
+        }
+    }
+    return out;
+}
+
+// A JSON object mapping stringified file indices to values, e.g.
+// {"0": -1, "2": true} for the legacy priority / wanted maps.
+std::vector<std::pair<int, nlohmann::json>> get_index_map_arg(
+    nlohmann::json const& args, std::string const& key)
+{
+    std::vector<std::pair<int, nlohmann::json>> out;
+    if (auto const* value = arg_find(args, key); value != nullptr && value->is_object())
+    {
+        for (auto it = value->begin(); it != value->end(); ++it)
+        {
+            try
+            {
+                out.emplace_back(std::stoi(it.key()), it.value());
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+    return out;
+}
+
 // --- Settings mutation helpers (session-set) -------------------------------
 // Same "only overwrite when present and of the expected type" rule
 // as settings.cpp, but writing into a live Settings instead of
@@ -870,11 +910,15 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         return nlohmann::json{{"torrent-added", true}};
     }
 
-    if (normalized == "torrent-start" || normalized == "torrent-start-now")
+    if (normalized == "torrent-start")
     {
-        // start-now is approximated as start: this build has no
-        // separate queue-bypass state in the store contract.
         store_.start(resolve_ids(arguments, store_.metas()));
+        return empty_arguments();
+    }
+
+    if (normalized == "torrent-start-now")
+    {
+        store_.start_now(resolve_ids(arguments, store_.metas()));
         return empty_arguments();
     }
 
@@ -899,53 +943,212 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
 
     if (normalized == "torrent-set")
     {
-        for (int const id : resolve_ids(arguments, store_.metas()))
-        {
-            if (auto const location = get_string_arg(arguments, "location");
-                location.has_value())
-            {
-                store_.set_download_dir(id, std::filesystem::path(*location));
-            }
+        // Pre-parse the keys that apply to every id, once.
+        std::optional<std::string> const location = get_string_arg(arguments, "location");
+        std::optional<int> const peer_limit = get_int_arg(arguments, "peer-limit");
+        std::optional<int> const upload_slots = get_int_arg(arguments, "upload-slots");
+        std::optional<int> const bandwidth_priority = get_int_arg(arguments, "bandwidth_priority");
+        std::optional<int> const bandwidth_priority_hyphen = get_int_arg(arguments, "bandwidth-priority");
+        std::optional<bool> const paused_arg = [&]() -> std::optional<bool> {
             if (auto const* value = arg_find(arguments, "paused");
                 value != nullptr && value->is_boolean())
             {
-                store_.set_paused(id, value->get<bool>());
+                return value->get<bool>();
             }
-            if (auto const peer_limit = get_int_arg(arguments, "peer-limit");
-                peer_limit.has_value())
+            return std::optional<bool>{};
+        }();
+        // Rate limits, per direction: a limit without its enabled flag
+        // implies enabled; an enabled flag without a limit only
+        // toggles the flag, keeping the stored limit.
+        auto const download_limit = get_int_arg(arguments, "download-limit");
+        auto const upload_limit = get_int_arg(arguments, "upload-limit");
+        bool const download_limit_present = arg_find(arguments, "download-limit") != nullptr;
+        bool const upload_limit_present = arg_find(arguments, "upload-limit") != nullptr;
+        bool const download_enabled_present = arg_find(arguments, "download-limited") != nullptr
+            || arg_find(arguments, "download-limit-enabled") != nullptr;
+        bool const upload_enabled_present = arg_find(arguments, "upload-limited") != nullptr
+            || arg_find(arguments, "upload-limit-enabled") != nullptr;
+        bool const download_enabled = get_bool_arg(arguments, "download-limited",
+                                                   get_bool_arg(arguments, "download-limit-enabled",
+                                                                download_limit_present));
+        bool const upload_enabled = get_bool_arg(arguments, "upload-limited",
+                                                  get_bool_arg(arguments, "upload-limit-enabled",
+                                                               upload_limit_present));
+        std::optional<std::string> const group = get_string_arg(arguments, "group");
+        std::optional<std::string> const tracker_list = get_string_arg(arguments, "tracker-list");
+        std::optional<std::string> const tracker_add = get_string_arg(arguments, "tracker-add");
+        std::optional<std::string> const tracker_remove = get_string_arg(arguments, "tracker-remove");
+        std::optional<std::string> const tracker_replace_old = get_string_arg(arguments, "tracker-replace");
+        // tracker_replace in upstream is an array [old, new].
+        std::vector<std::string> const tracker_replace_pair =
+            get_string_vector_arg(arguments, "tracker-replace");
+        std::optional<bool> const sequential = [&]() -> std::optional<bool> {
+            if (auto const* value = arg_find(arguments, "sequential-download");
+                value != nullptr && value->is_boolean())
+            {
+                return value->get<bool>();
+            }
+            return std::optional<bool>{};
+        }();
+        auto const files_wanted = get_int_vector_arg(arguments, "files-wanted");
+        auto const files_unwanted = get_int_vector_arg(arguments, "files-unwanted");
+        auto const priority_high = get_int_vector_arg(arguments, "priority-high");
+        auto const priority_low = get_int_vector_arg(arguments, "priority-low");
+        auto const priority_normal = get_int_vector_arg(arguments, "priority-normal");
+        auto const priority_map = get_index_map_arg(arguments, "priority");
+        auto const wanted_map = get_index_map_arg(arguments, "wanted");
+        bool const has_files_wanted = arg_find(arguments, "files-wanted") != nullptr;
+        bool const has_files_unwanted = arg_find(arguments, "files-unwanted") != nullptr;
+        bool const has_priority_high = arg_find(arguments, "priority-high") != nullptr;
+        bool const has_priority_low = arg_find(arguments, "priority-low") != nullptr;
+        bool const has_priority_normal = arg_find(arguments, "priority-normal") != nullptr;
+
+        for (int const id : resolve_ids(arguments, store_.metas()))
+        {
+            if (location.has_value())
+            {
+                store_.set_download_dir(id, std::filesystem::path(*location));
+            }
+            if (paused_arg.has_value())
+            {
+                store_.set_paused(id, *paused_arg);
+            }
+            if (peer_limit.has_value())
             {
                 store_.set_peer_limit(id, *peer_limit);
             }
-            if (auto const upload_slots = get_int_arg(arguments, "upload-slots");
-                upload_slots.has_value())
+            if (upload_slots.has_value())
             {
                 store_.set_upload_slots(id, *upload_slots);
             }
-            // Rate limits: if any of the four keys is present, one
-            // set_rate_limits call carries them all. A limit present
-            // without its enabled flag implies enabled; an enabled
-            // flag present without its limit keeps the limit unknown
-            // (nullopt, the store keeps the current value).
-            bool const any_rate = arg_find(arguments, "download-limit") != nullptr
-                || arg_find(arguments, "download-limit-enabled") != nullptr
-                || arg_find(arguments, "upload-limit") != nullptr
-                || arg_find(arguments, "upload-limit-enabled") != nullptr;
-            if (any_rate)
+            if (bandwidth_priority.has_value())
             {
-                std::optional<int> const download_limit = get_int_arg(arguments, "download-limit");
-                std::optional<int> const upload_limit = get_int_arg(arguments, "upload-limit");
-                bool const download_enabled = get_bool_arg(arguments, "download-limit-enabled",
-                                                           download_limit.has_value());
-                bool const upload_enabled = get_bool_arg(arguments, "upload-limit-enabled",
-                                                          upload_limit.has_value());
-                store_.set_rate_limits(id, download_limit, download_enabled,
-                                       upload_limit, upload_enabled);
+                store_.set_bandwidth_priority(id, *bandwidth_priority);
+            }
+            else if (bandwidth_priority_hyphen.has_value())
+            {
+                store_.set_bandwidth_priority(id, *bandwidth_priority_hyphen);
+            }
+            if (arg_find(arguments, "honors-session-limits") != nullptr)
+            {
+                store_.set_honors_session_limits(id,
+                    get_bool_arg(arguments, "honors-session-limits", true));
+            }
+            if (auto const* value = arg_find(arguments, "seed-ratio-limit"); value != nullptr && value->is_number())
+            {
+                int const mode = get_int_arg(arguments, "seed-ratio-mode").value_or(0);
+                store_.set_seed_ratio(id, value->get<double>(), mode);
+            }
+            else if (auto const mode = get_int_arg(arguments, "seed-ratio-mode"); mode.has_value())
+            {
+                auto const meta = store_.meta(id);
+                store_.set_seed_ratio(id, meta ? meta->seed_ratio_limit : -1.0, *mode);
+            }
+            if (auto const limit = get_int_arg(arguments, "seed-idle-limit"); limit.has_value())
+            {
+                int const mode = get_int_arg(arguments, "seed-idle-mode").value_or(0);
+                store_.set_seed_idle(id, *limit, mode);
+            }
+            else if (auto const mode = get_int_arg(arguments, "seed-idle-mode"); mode.has_value())
+            {
+                auto const meta = store_.meta(id);
+                store_.set_seed_idle(id, meta ? meta->seed_idle_limit : -1, *mode);
+            }
+            if (group.has_value())
+            {
+                store_.set_group(id, *group);
+            }
+            if (download_limit_present && download_limit.has_value())
+            {
+                store_.set_download_limit(id, *download_limit, download_enabled);
+            }
+            else if (download_enabled_present)
+            {
+                store_.set_download_limited(id, download_enabled);
+            }
+            if (upload_limit_present && upload_limit.has_value())
+            {
+                store_.set_upload_limit(id, *upload_limit, upload_enabled);
+            }
+            else if (upload_enabled_present)
+            {
+                store_.set_upload_limited(id, upload_enabled);
+            }
+            if (sequential.has_value())
+            {
+                store_.set_sequential_download(id, *sequential);
             }
             if (auto const* value = arg_find(arguments, "labels");
                 value != nullptr && value->is_array())
             {
                 store_.set_labels(id, get_string_vector_arg(arguments, "labels"));
             }
+            // File priorities / wanted. Empty index arrays = all files
+            // (the store treats an empty vector that way).
+            if (has_files_wanted)
+            {
+                store_.set_files_wanted(id, files_wanted, true);
+            }
+            if (has_files_unwanted)
+            {
+                store_.set_files_wanted(id, files_unwanted, false);
+            }
+            if (has_priority_high)
+            {
+                store_.set_file_priority(id, priority_high, 1);
+            }
+            if (has_priority_low)
+            {
+                store_.set_file_priority(id, priority_low, -1);
+            }
+            if (has_priority_normal)
+            {
+                store_.set_file_priority(id, priority_normal, 0);
+            }
+            for (auto const& [index, value] : priority_map)
+            {
+                if (value.is_number())
+                {
+                    store_.set_file_priority(id, {index}, static_cast<int>(value.get<std::int64_t>()));
+                }
+            }
+            for (auto const& [index, value] : wanted_map)
+            {
+                if (value.is_boolean())
+                {
+                    store_.set_files_wanted(id, {index}, value.get<bool>());
+                }
+            }
+            if (tracker_list.has_value())
+            {
+                store_.set_tracker_list(id, *tracker_list);
+            }
+            else
+            {
+                if (tracker_add.has_value())
+                {
+                    store_.tracker_add(id, *tracker_add);
+                }
+                if (tracker_remove.has_value())
+                {
+                    store_.tracker_remove(id, *tracker_remove);
+                }
+                if (tracker_replace_pair.size() >= 2)
+                {
+                    store_.tracker_replace(id, tracker_replace_pair[0], tracker_replace_pair[1]);
+                }
+                else if (tracker_replace_old.has_value()
+                    && arg_find(arguments, "tracker-replace-new") != nullptr)
+                {
+                    if (auto const replacement = get_string_arg(arguments, "tracker-replace-new");
+                        replacement.has_value())
+                    {
+                        store_.tracker_replace(id, *tracker_replace_old, *replacement);
+                    }
+                }
+            }
+            // queue_position is owned by the queue-move methods, not
+            // torrent-set in this build.
         }
         return empty_arguments();
     }
@@ -1015,14 +1218,16 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
                 ++active;
             }
         }
-        // current / cumulative counters are own-state in upstream;
-        // this build reports zeros (documented approximation).
-        nlohmann::json const zero_stats = {
-            {"uploaded_bytes", 0},
-            {"downloaded_bytes", 0},
-            {"files_added", 0},
-            {"seconds_active", 0},
-            {"session_count", 0},
+        // session_status::total_download / total_upload accumulate
+        // since session start, so they serve as current_stats.
+        // cumulative_stats = current + an own base (0 for now: no
+        // persisted base yet, so cumulative == current).
+        nlohmann::json const current_stats = {
+            {"uploaded_bytes", status.total_upload},
+            {"downloaded_bytes", status.total_download},
+            {"files_added", store_.files_added()},
+            {"seconds_active", store_.seconds_active()},
+            {"session_count", 1},
         };
         return nlohmann::json{
             {"active_torrent_count", active},
@@ -1030,8 +1235,8 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             {"torrent_count", static_cast<std::int64_t>(store_.metas().size())},
             {"download_speed", status.download_rate},
             {"upload_speed", status.upload_rate},
-            {"current_stats", zero_stats},
-            {"cumulative_stats", zero_stats},
+            {"current_stats", current_stats},
+            {"cumulative_stats", current_stats},
         };
     }
 
@@ -1041,14 +1246,57 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         return nlohmann::json{{"group", nlohmann::json::array()}};
     }
 
-    if (normalized == "group-set" || normalized == "session-close"
-        || normalized == "torrent-reannounce" || normalized == "torrent-rename-path"
-        || normalized == "queue-move-top" || normalized == "queue-move-up"
-        || normalized == "queue-move-down" || normalized == "queue-move-bottom")
+    if (normalized == "torrent-reannounce")
     {
-        // No-op placeholders: queue order, groups, reannounce and
-        // rename have no store support yet; session-close leaves
-        // shutdown to the main loop.
+        store_.reannounce(resolve_ids(arguments, store_.metas()));
+        return empty_arguments();
+    }
+
+    if (normalized == "torrent-rename-path")
+    {
+        auto const ids = resolve_ids(arguments, store_.metas());
+        auto const path = get_string_arg(arguments, "path");
+        auto const name = get_string_arg(arguments, "name");
+        if (ids.size() == 1 && path.has_value() && name.has_value()
+            && store_.rename_path(ids[0], *path, *name))
+        {
+            return nlohmann::json{
+                {"id", ids[0]},
+                {"path", *path},
+                {"name", *name},
+            };
+        }
+        // Fire-and-forget failure: no metadata yet, unknown path, or
+        // not exactly one id.
+        return nlohmann::json{{"error", std::string{"no such file"}}};
+    }
+
+    if (normalized == "queue-move-top")
+    {
+        store_.queue_move_top(resolve_ids(arguments, store_.metas()));
+        return empty_arguments();
+    }
+    if (normalized == "queue-move-up")
+    {
+        store_.queue_move_up(resolve_ids(arguments, store_.metas()));
+        return empty_arguments();
+    }
+    if (normalized == "queue-move-down")
+    {
+        store_.queue_move_down(resolve_ids(arguments, store_.metas()));
+        return empty_arguments();
+    }
+    if (normalized == "queue-move-bottom")
+    {
+        store_.queue_move_bottom(resolve_ids(arguments, store_.metas()));
+        return empty_arguments();
+    }
+
+    if (normalized == "group-set" || normalized == "session-close")
+    {
+        // Groups are per-torrent state only in this build (see
+        // torrent-set `group`); session-close leaves shutdown to
+        // the main loop.
         return empty_arguments();
     }
 

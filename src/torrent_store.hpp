@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -27,7 +28,25 @@ struct TorrentMeta
     std::filesystem::path download_dir;
     std::vector<std::string> labels;
     std::int64_t added_date = 0; // epoch seconds
-    int queue_position = 0; // 0 = not queued (queue policy is a later milestone)
+    int queue_position = 0; // index in the torrent's current queue, 0 if not queued
+    bool queued = false; // in a queue and past its active slot (position >= queue size, queue enabled)
+    // Own state (M3): libtorrent has no equivalent for most of these.
+    int bandwidth_priority = 0; // -1 low, 0 normal, 1 high
+    bool honors_session_limits = true;
+    double seed_ratio_limit = -1.0; // -1 = unset (mode 0/1 falls back to the session default)
+    int seed_ratio_mode = 0; // 0 session, 1 global, 2 per-torrent
+    int seed_idle_limit = -1; // minutes, -1 = unset
+    int seed_idle_mode = 0; // 0 session, 1 global, 2 per-torrent
+    std::string group;
+    bool sequential_download = false;
+    int download_limit = -1; // KiB/s, -1 = unlimited
+    bool download_limited = false;
+    bool has_download_limit = false;
+    int upload_limit = -1; // KiB/s, -1 = unlimited
+    bool upload_limited = false;
+    bool has_upload_limit = false;
+    int peer_limit = 0; // as reported by the handle when unset
+    bool has_peer_limit = false;
 };
 
 // TorrentStore is a registry of torrents on top of Engine: it assigns
@@ -60,6 +79,16 @@ struct TorrentMeta
 // cannot resurrect a paused torrent). New torrents are also added
 // without auto_managed for the same reason.
 //
+// Queues (M3) are own order, not libtorrent's: start() appends to the
+// end of the download queue (seed queue when the torrent is complete),
+// pause() removes from both, start_now() moves to the front of the
+// relevant queue, and queue_move_* reorder within whichever queue a
+// torrent is in. A torrent is "queued" (status 3/5) when it sits in a
+// queue past the active slot, i.e. position >= queue size while the
+// corresponding queue is enabled; otherwise it is active. Stalled
+// handling and promotion as slots free up are not modelled: order and
+// position are the core, status is derived from position alone.
+//
 // set_settings() only affects torrents added afterwards; it does not
 // re-apply session-wide settings (Engine::apply_settings() does
 // that) nor retroactively change existing per-torrent limits.
@@ -89,10 +118,59 @@ public:
                          std::optional<int> upload_kibs, bool upload_enabled);
     void set_labels(int id, std::vector<std::string> const& labels);
     void set_paused(int id, bool paused);
+    // M3: own state setters (see TorrentMeta).
+    void set_bandwidth_priority(int id, int priority);
+    void set_honors_session_limits(int id, bool honors);
+    void set_seed_ratio(int id, double limit, int mode);
+    void set_seed_idle(int id, int limit_minutes, int mode);
+    void set_group(int id, std::string const& group);
+    void set_sequential_download(int id, bool enabled);
+    void set_download_limit(int id, int kibs, bool enabled);
+    void set_download_limited(int id, bool enabled);
+    void set_upload_limit(int id, int kibs, bool enabled);
+    void set_upload_limited(int id, bool enabled);
+    // File priorities. `indices` empty means all files. Priorities use
+    // Transmission values: -1 low, 0 normal, 1 high.
+    void set_file_priority(int id, std::vector<int> const& indices, int priority);
+    void set_files_wanted(int id, std::vector<int> const& indices, bool wanted);
+    // Trackers. tracker_list is tiered text (blank line between tiers);
+    // tracker_add/remove/replace operate on a single URL.
+    void set_tracker_list(int id, std::string const& tiered);
+    void tracker_add(int id, std::string const& url);
+    void tracker_remove(int id, std::string const& url);
+    void tracker_replace(int id, std::string const& old_url, std::string const& new_url);
+    // Queues (own download/seed order; see the header comment).
+    void start_now(std::vector<int> const& ids);
+    void queue_move_top(std::vector<int> const& ids);
+    void queue_move_up(std::vector<int> const& ids);
+    void queue_move_down(std::vector<int> const& ids);
+    void queue_move_bottom(std::vector<int> const& ids);
+    int queue_position(int id) const;
+    bool queue_is_queued(int id) const;
+    void reannounce(std::vector<int> const& ids);
+    // Exactly one id. Finds the file by `path` (relative file_path,
+    // falling back to a unique basename match) and renames it to
+    // `name`. Returns false when no handle/metadata or no such file.
+    bool rename_path(int id, std::string const& path, std::string const& name);
+    std::int64_t files_added() const;
+    std::int64_t seconds_active() const;
 private:
+    // Queue helpers; caller holds mutex_ unless noted.
+    void enqueue_locked(int id, bool seed_queue);
+    void dequeue_locked(int id);
+    void move_to_front_locked(int id, bool seed_queue);
+    void move_to_end_locked(int id, bool seed_queue);
+    // Whether the handle's torrent is complete/seeding (seed queue
+    // vs download queue decision for start/start_now).
+    static bool handle_is_seeding(libtorrent::torrent_handle const& found);
+    void refresh_queue_state_locked() const;
     Engine& engine_;
     Settings settings_;
     mutable std::mutex mutex_;
     int next_id_ = 1;
-    std::map<int, TorrentMeta> metas_;
+    mutable std::map<int, TorrentMeta> metas_;
+    std::vector<int> download_queue_; // ids in order, front first
+    std::vector<int> seed_queue_;
+    std::int64_t files_added_ = 0;
+    std::chrono::steady_clock::time_point start_time_{};
 };

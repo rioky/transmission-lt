@@ -6,8 +6,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <libtorrent/announce_entry.hpp>
+#include <libtorrent/download_priority.hpp>
 #include <libtorrent/session_status.hpp>
 #include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_info.hpp>
 
 #include "settings.hpp"
 #include "torrent_store.hpp"
@@ -51,13 +54,15 @@
 //   std::int64_t added_date;                 // unix seconds,
 //                                             // 0 = unknown (then
 //                                             // status.added_time)
-//   int queue_position;                       // 0 = not queued in
-//                                             // the store; > 0 wins
-//                                             // over status, 0 falls
-//                                             // back to
-//                                             // status.queue_position
-// No other meta state (limits, ratios, peer limit, ...) is consulted:
-// those come from the handle / status (see .cpp notes).
+//   int queue_position;                       // index in the store's
+//                                             // download/seed queue,
+//                                             // 0 = not queued
+//   bool queued;                              // past the active slot
+//   bandwidth_priority, honors_session_limits, seed_ratio_*,
+//   seed_idle_*, group, sequential_download, download/upload limits
+//   (+ enabled, + has_*), peer_limit (+ has_peer_limit)
+// Meta state wins over handle/status for limits, peer_limit and the
+// own-state fields; the rest comes from the handle / status.
 
 // One torrent object for torrent-get. `handle` is queried via
 // status() (default flags: includes name, save_path, torrent_file,
@@ -80,18 +85,21 @@
 //   download_limit, download_limited (alias download_limit_enabled),
 //   metadata_percent_complete, is_finished, is_stalled, is_private,
 //   piece_count, piece_size, have_valid, comment, creator,
-//   date_created, corrupt_ever, bandwidth_priority,
-//   announce_response, recheck_progress, size_when_done,
-//   desired_available, peers_sending_to_us, peers_getting_from_us,
-//   seconds_downloading, seconds_seeding, done_date,
-//   honors_session_limits, sequential_download, peers (empty array),
-//   trackers (empty array), manual_announce_time.
-// Omitted (M2 / nested, see docs/rpc-parity.md): first_seen, files,
-// file_stats, file_count, priorities, wanted, bytes_completed,
-// peers_from, tracker_stats, tracker_list, webseeds, webseeds_ex,
-// webseeds_sending_to_us, magnet_link, group, torrent_file,
-// seed_ratio_*, seed_idle_*, start_date, edit_date, eta_idle,
-// have_unchecked, recheck details beyond progress, source.
+//   date_created, corrupt_ever, bandwidth_priority, group,
+//   seed_ratio_limit/mode, seed_idle_limit/mode, announce_response,
+//   recheck_progress, size_when_done, desired_available,
+//   peers_sending_to_us, peers_getting_from_us, seconds_downloading,
+//   seconds_seeding, done_date, honors_session_limits,
+//   sequential_download, peers, trackers, tracker_stats,
+//   tracker_list, files, file_stats, file_count, priorities, wanted,
+//   bytes_completed, peers_from, webseeds, webseeds_ex,
+//   webseeds_sending_to_us, magnet_link, manual_announce_time.
+// Omitted (see docs/rpc-parity.md): first_seen, torrent_file,
+// start_date, edit_date, eta_idle, have_unchecked, source, and
+// seed_ratio / seed_idle enforcement (stored, not swept yet).
+// Nested objects are built from handle.trackers() (2.0.16 has no
+// get_tracker_info()), get_peer_info(), file_progress() and
+// get_file_priorities(); see rpc_fields.cpp notes.
 // `status` mapping: 0 stopped, 1 check wait, 2 checking,
 // 3 download wait, 4 downloading, 5 seed wait, 6 seeding (derived
 // from state + paused / auto_managed flags + is_seeding).

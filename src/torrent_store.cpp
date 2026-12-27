@@ -1,5 +1,6 @@
 #include "torrent_store.hpp"
 
+#include <cctype>
 #include <chrono>
 #include <fstream>
 #include <limits>
@@ -7,13 +8,17 @@
 #include <utility>
 
 #include <libtorrent/add_torrent_params.hpp>
+#include <libtorrent/announce_entry.hpp>
 #include <libtorrent/config.hpp>
+#include <libtorrent/download_priority.hpp>
 #include <libtorrent/error_code.hpp>
+#include <libtorrent/file_storage.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/storage_defs.hpp>
 #include <libtorrent/torrent_flags.hpp>
 #include <libtorrent/torrent_info.hpp>
+#include <libtorrent/torrent_status.hpp>
 
 #include "settings_map.hpp"
 
@@ -103,11 +108,76 @@ int kibs_to_bps(std::optional<int> kibs, bool enabled)
     return clamp_to_int(static_cast<std::int64_t>(*kibs) * 1024);
 }
 
+std::string trim_copy(std::string value)
+{
+    auto const is_space = [](unsigned char c) { return std::isspace(c) != 0; };
+    while (!value.empty() && is_space(static_cast<unsigned char>(value.front())))
+    {
+        value.erase(value.begin());
+    }
+    while (!value.empty() && is_space(static_cast<unsigned char>(value.back())))
+    {
+        value.pop_back();
+    }
+    return value;
+}
+
+// Tiered tracker text -> announce_entries: blank lines separate
+// tiers, non-blank lines in order belong to the current tier.
+std::vector<lt::announce_entry> parse_tracker_list(std::string const& tiered)
+{
+    std::vector<lt::announce_entry> out;
+    int tier = 0;
+    std::size_t pos = 0;
+    while (pos <= tiered.size())
+    {
+        std::size_t const eol = tiered.find('\n', pos);
+        std::string line = trim_copy(tiered.substr(
+            pos, eol == std::string::npos ? std::string::npos : eol - pos));
+        if (line.empty())
+        {
+            ++tier;
+        }
+        else
+        {
+            lt::announce_entry entry(line);
+            entry.tier = static_cast<std::uint8_t>(tier);
+            out.push_back(std::move(entry));
+        }
+        if (eol == std::string::npos)
+        {
+            break;
+        }
+        pos = eol + 1;
+    }
+    return out;
+}
+
+bool tracker_urls_equal(std::string const& a, std::string const& b)
+{
+    // Compare case-insensitively for the scheme/host part only by a
+    // full lower-case compare: tracker URLs differ only in case
+    // insensitively in practice, and exact paths are preserved.
+    std::string la = a;
+    std::string lb = b;
+    for (auto& c : la) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (auto& c : lb) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return la == lb;
+}
+
+lt::download_priority_t transmission_to_libtorrent_priority(int priority)
+{
+    if (priority < 0) return lt::low_priority; // -1 low
+    if (priority > 0) return lt::top_priority; // 1 high
+    return lt::default_priority; // 0 normal
+}
+
 } // namespace
 
 TorrentStore::TorrentStore(Engine& engine, Settings const& settings)
     : engine_(engine)
     , settings_(settings)
+    , start_time_(std::chrono::steady_clock::now())
 {
 }
 
@@ -182,6 +252,7 @@ std::optional<int> TorrentStore::add_metainfo(std::vector<char> const& metainfo,
     meta.download_dir = resolved_save_path;
     meta.added_date = now_epoch_seconds();
     meta.queue_position = 0;
+    bool const seed_queue = handle_is_seeding(added);
 
     std::lock_guard<std::mutex> lock(mutex_);
     // A concurrent add of the same torrent may have won the race
@@ -197,6 +268,11 @@ std::optional<int> TorrentStore::add_metainfo(std::vector<char> const& metainfo,
         }
     }
     metas_.emplace(id, std::move(meta));
+    ++files_added_;
+    if (!paused)
+    {
+        enqueue_locked(id, seed_queue);
+    }
     return id;
 }
 
@@ -264,6 +340,7 @@ std::optional<int> TorrentStore::add_magnet(std::string const& magnet_uri, bool 
     meta.download_dir = resolved_save_path;
     meta.added_date = now_epoch_seconds();
     meta.queue_position = 0;
+    bool const seed_queue = handle_is_seeding(added);
 
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto const& entry : metas_)
@@ -274,6 +351,11 @@ std::optional<int> TorrentStore::add_magnet(std::string const& magnet_uri, bool 
         }
     }
     metas_.emplace(id, std::move(meta));
+    ++files_added_;
+    if (!paused)
+    {
+        enqueue_locked(id, seed_queue);
+    }
     return id;
 }
 
@@ -305,6 +387,7 @@ std::optional<int> TorrentStore::add_file(std::filesystem::path const& torrent_f
 std::vector<TorrentMeta> TorrentStore::metas() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    refresh_queue_state_locked();
     std::vector<TorrentMeta> result;
     result.reserve(metas_.size());
     for (auto const& entry : metas_)
@@ -314,9 +397,86 @@ std::vector<TorrentMeta> TorrentStore::metas() const
     return result;
 }
 
+void TorrentStore::refresh_queue_state_locked() const
+{
+    for (auto& entry : metas_)
+    {
+        entry.second.queue_position = 0;
+        entry.second.queued = false;
+        for (std::size_t i = 0; i < download_queue_.size(); ++i)
+        {
+            if (download_queue_[i] == entry.first)
+            {
+                entry.second.queue_position = static_cast<int>(i);
+                entry.second.queued = settings_.download_queue_enabled
+                    && settings_.download_queue_size > 0
+                    && i >= settings_.download_queue_size;
+                break;
+            }
+        }
+        if (!entry.second.queued)
+        {
+            for (std::size_t i = 0; i < seed_queue_.size(); ++i)
+            {
+                if (seed_queue_[i] == entry.first)
+                {
+                    entry.second.queue_position = static_cast<int>(i);
+                    entry.second.queued = settings_.seed_queue_enabled
+                        && settings_.seed_queue_size > 0
+                        && i >= settings_.seed_queue_size;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void TorrentStore::enqueue_locked(int id, bool seed_queue)
+{
+    dequeue_locked(id);
+    (seed_queue ? seed_queue_ : download_queue_).push_back(id);
+}
+
+void TorrentStore::dequeue_locked(int id)
+{
+    auto erase_from = [id](std::vector<int>& queue) {
+        queue.erase(std::remove(queue.begin(), queue.end(), id), queue.end());
+    };
+    erase_from(download_queue_);
+    erase_from(seed_queue_);
+}
+
+void TorrentStore::move_to_front_locked(int id, bool seed_queue)
+{
+    dequeue_locked(id);
+    (seed_queue ? seed_queue_ : download_queue_).insert(
+        (seed_queue ? seed_queue_ : download_queue_).begin(), id);
+}
+
+void TorrentStore::move_to_end_locked(int id, bool seed_queue)
+{
+    enqueue_locked(id, seed_queue);
+}
+
+bool TorrentStore::handle_is_seeding(libtorrent::torrent_handle const& found)
+{
+    try
+    {
+        auto const status = found.status();
+        return status.is_seeding || status.is_finished
+            || status.state == lt::torrent_status::seeding
+            || status.state == lt::torrent_status::finished;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 std::optional<TorrentMeta> TorrentStore::meta(int id) const
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    refresh_queue_state_locked();
     auto const it = metas_.find(id);
     if (it == metas_.end())
     {
@@ -370,7 +530,21 @@ void TorrentStore::start(std::vector<int> const& ids)
     {
         if (auto const found = handle(id))
         {
+            bool const seed_queue = handle_is_seeding(*found);
             found->resume();
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (metas_.find(id) != metas_.end())
+            {
+                // Append only when not already queued: re-starting a
+                // torrent keeps its existing place.
+                bool const already = std::find(download_queue_.begin(), download_queue_.end(), id)
+                        != download_queue_.end()
+                    || std::find(seed_queue_.begin(), seed_queue_.end(), id) != seed_queue_.end();
+                if (!already)
+                {
+                    enqueue_locked(id, seed_queue);
+                }
+            }
         }
     }
 }
@@ -383,6 +557,8 @@ void TorrentStore::pause(std::vector<int> const& ids)
         {
             found->pause();
         }
+        std::lock_guard<std::mutex> lock(mutex_);
+        dequeue_locked(id);
     }
 }
 
@@ -399,6 +575,7 @@ void TorrentStore::remove(std::vector<int> const& ids, bool delete_files)
         // remove() always cleans up the registry entry.
         std::lock_guard<std::mutex> lock(mutex_);
         metas_.erase(id);
+        dequeue_locked(id);
     }
 }
 
@@ -442,6 +619,12 @@ void TorrentStore::set_peer_limit(int id, int limit)
     {
         found->set_max_connections(limit); // -1 = unlimited
     }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.peer_limit = limit;
+        it->second.has_peer_limit = true;
+    }
 }
 
 void TorrentStore::set_upload_slots(int id, int slots)
@@ -452,13 +635,83 @@ void TorrentStore::set_upload_slots(int id, int slots)
     }
 }
 
-void TorrentStore::set_rate_limits(int id, std::optional<int> download_kibs, bool download_enabled,
-                                   std::optional<int> upload_kibs, bool upload_enabled)
+void TorrentStore::set_download_limit(int id, int kibs, bool enabled)
 {
     if (auto const found = handle(id))
     {
-        found->set_download_limit(kibs_to_bps(download_kibs, download_enabled));
-        found->set_upload_limit(kibs_to_bps(upload_kibs, upload_enabled));
+        found->set_download_limit(kibs_to_bps(kibs, enabled));
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.download_limit = kibs < 0 ? -1 : kibs;
+        it->second.download_limited = enabled && kibs >= 0;
+        it->second.has_download_limit = true;
+    }
+}
+
+void TorrentStore::set_download_limited(int id, bool enabled)
+{
+    int stored = -1;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto const it = metas_.find(id); it != metas_.end() && it->second.has_download_limit)
+        {
+            stored = it->second.download_limit;
+        }
+    }
+    if (auto const found = handle(id))
+    {
+        found->set_download_limit(kibs_to_bps(stored, enabled));
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.download_limited = enabled && stored >= 0;
+        if (stored >= 0)
+        {
+            it->second.has_download_limit = true;
+        }
+    }
+}
+
+void TorrentStore::set_upload_limit(int id, int kibs, bool enabled)
+{
+    if (auto const found = handle(id))
+    {
+        found->set_upload_limit(kibs_to_bps(kibs, enabled));
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.upload_limit = kibs < 0 ? -1 : kibs;
+        it->second.upload_limited = enabled && kibs >= 0;
+        it->second.has_upload_limit = true;
+    }
+}
+
+void TorrentStore::set_upload_limited(int id, bool enabled)
+{
+    int stored = -1;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto const it = metas_.find(id); it != metas_.end() && it->second.has_upload_limit)
+        {
+            stored = it->second.upload_limit;
+        }
+    }
+    if (auto const found = handle(id))
+    {
+        found->set_upload_limit(kibs_to_bps(stored, enabled));
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.upload_limited = enabled && stored >= 0;
+        if (stored >= 0)
+        {
+            it->second.has_upload_limit = true;
+        }
     }
 }
 
@@ -473,15 +726,493 @@ void TorrentStore::set_labels(int id, std::vector<std::string> const& labels)
 
 void TorrentStore::set_paused(int id, bool paused)
 {
+    if (paused)
+    {
+        pause({id});
+    }
+    else
+    {
+        start({id});
+    }
+}
+
+// --- M3 own-state setters ------------------------------------------------
+
+void TorrentStore::set_bandwidth_priority(int id, int priority)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.bandwidth_priority = std::clamp(priority, -1, 1);
+    }
+}
+
+void TorrentStore::set_honors_session_limits(int id, bool honors)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.honors_session_limits = honors;
+    }
+}
+
+void TorrentStore::set_seed_ratio(int id, double limit, int mode)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.seed_ratio_limit = limit;
+        it->second.seed_ratio_mode = std::clamp(mode, 0, 2);
+    }
+}
+
+void TorrentStore::set_seed_idle(int id, int limit_minutes, int mode)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.seed_idle_limit = limit_minutes;
+        it->second.seed_idle_mode = std::clamp(mode, 0, 2);
+    }
+}
+
+void TorrentStore::set_group(int id, std::string const& group)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.group = group;
+    }
+}
+
+void TorrentStore::set_sequential_download(int id, bool enabled)
+{
     if (auto const found = handle(id))
     {
-        if (paused)
+        // 2.0.16: no set_sequential_download() on the handle except
+        // the deprecated one; toggle the flag instead.
+        if (enabled)
         {
-            found->pause();
+            found->set_flags(lt::torrent_flags::sequential_download);
         }
         else
         {
-            found->resume();
+            found->unset_flags(lt::torrent_flags::sequential_download);
         }
     }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto const it = metas_.find(id); it != metas_.end())
+    {
+        it->second.sequential_download = enabled;
+    }
+}
+
+// Apply a priority change to `indices` (empty = all files) on top of
+// the handle's current priorities. No metadata yet -> no-op.
+void TorrentStore::set_file_priority(int id, std::vector<int> const& indices, int priority)
+{
+    auto const found = handle(id);
+    if (!found)
+    {
+        return;
+    }
+    try
+    {
+        auto current = found->get_file_priorities();
+        if (current.empty())
+        {
+            return;
+        }
+        lt::download_priority_t const target = transmission_to_libtorrent_priority(priority);
+        if (indices.empty())
+        {
+            std::fill(current.begin(), current.end(), target);
+        }
+        else
+        {
+            for (int index : indices)
+            {
+                if (index >= 0 && static_cast<std::size_t>(index) < current.size())
+                {
+                    current[static_cast<std::size_t>(index)] = target;
+                }
+            }
+        }
+        found->prioritize_files(current);
+        // Sync barrier: prioritize_files() is async; a query forces
+        // the main thread to process it before we return.
+        (void)found->get_file_priorities();
+    }
+    catch (...)
+    {
+    }
+}
+
+void TorrentStore::set_files_wanted(int id, std::vector<int> const& indices, bool wanted)
+{
+    // Wanted = normal priority, unwanted = dont_download. Reuse the
+    // priority path by mapping directly instead of via set_file_priority
+    // (whose -1/0/1 scale has no "unwanted" distinct from low).
+    auto const found = handle(id);
+    if (!found)
+    {
+        return;
+    }
+    try
+    {
+        auto current = found->get_file_priorities();
+        if (current.empty())
+        {
+            return;
+        }
+        lt::download_priority_t const target = wanted ? lt::default_priority : lt::dont_download;
+        if (indices.empty())
+        {
+            std::fill(current.begin(), current.end(), target);
+        }
+        else
+        {
+            for (int index : indices)
+            {
+                if (index >= 0 && static_cast<std::size_t>(index) < current.size())
+                {
+                    current[static_cast<std::size_t>(index)] = target;
+                }
+            }
+        }
+        found->prioritize_files(current);
+        (void)found->get_file_priorities(); // sync barrier, as above
+    }
+    catch (...)
+    {
+    }
+}
+
+void TorrentStore::set_tracker_list(int id, std::string const& tiered)
+{
+    auto const found = handle(id);
+    if (!found)
+    {
+        return;
+    }
+    try
+    {
+        // 2.0.16: replace_trackers() is the whole-list setter
+        // (set_trackers / set_current_trackers arrived later).
+        found->replace_trackers(parse_tracker_list(tiered));
+        (void)found->trackers(); // sync barrier for the async replace
+    }
+    catch (...)
+    {
+    }
+}
+
+void TorrentStore::tracker_add(int id, std::string const& url)
+{
+    auto const found = handle(id);
+    if (!found || url.empty())
+    {
+        return;
+    }
+    try
+    {
+        lt::announce_entry entry(url);
+        found->add_tracker(entry);
+        (void)found->trackers();
+    }
+    catch (...)
+    {
+    }
+}
+
+void TorrentStore::tracker_remove(int id, std::string const& url)
+{
+    auto const found = handle(id);
+    if (!found || url.empty())
+    {
+        return;
+    }
+    try
+    {
+        auto current = found->trackers();
+        std::vector<lt::announce_entry> kept;
+        kept.reserve(current.size());
+        for (auto& entry : current)
+        {
+            if (!tracker_urls_equal(entry.url, url))
+            {
+                kept.push_back(std::move(entry));
+            }
+        }
+        if (kept.size() != current.size())
+        {
+            found->replace_trackers(std::move(kept));
+            (void)found->trackers();
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+void TorrentStore::tracker_replace(int id, std::string const& old_url, std::string const& new_url)
+{
+    auto const found = handle(id);
+    if (!found || old_url.empty() || new_url.empty())
+    {
+        return;
+    }
+    try
+    {
+        auto current = found->trackers();
+        bool replaced = false;
+        for (auto& entry : current)
+        {
+            if (!replaced && tracker_urls_equal(entry.url, old_url))
+            {
+                entry.url = new_url;
+                replaced = true;
+            }
+        }
+        if (replaced)
+        {
+            found->replace_trackers(std::move(current));
+            (void)found->trackers();
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+// --- M3 queues ------------------------------------------------------------
+
+void TorrentStore::start_now(std::vector<int> const& ids)
+{
+    for (int const id : ids)
+    {
+        if (auto const found = handle(id))
+        {
+            bool const seed_queue = handle_is_seeding(*found);
+            found->resume();
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (metas_.find(id) != metas_.end())
+            {
+                move_to_front_locked(id, seed_queue);
+            }
+        }
+    }
+}
+
+int TorrentStore::queue_position(int id) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (std::size_t i = 0; i < download_queue_.size(); ++i)
+    {
+        if (download_queue_[i] == id) return static_cast<int>(i);
+    }
+    for (std::size_t i = 0; i < seed_queue_.size(); ++i)
+    {
+        if (seed_queue_[i] == id) return static_cast<int>(i);
+    }
+    return 0;
+}
+
+bool TorrentStore::queue_is_queued(int id) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (std::size_t i = 0; i < download_queue_.size(); ++i)
+    {
+        if (download_queue_[i] == id)
+        {
+            return settings_.download_queue_enabled && settings_.download_queue_size > 0
+                && i >= settings_.download_queue_size;
+        }
+    }
+    for (std::size_t i = 0; i < seed_queue_.size(); ++i)
+    {
+        if (seed_queue_[i] == id)
+        {
+            return settings_.seed_queue_enabled && settings_.seed_queue_size > 0
+                && i >= settings_.seed_queue_size;
+        }
+    }
+    return false;
+}
+
+namespace
+{
+// Finds id in either queue; returns the queue vector and index, or
+// nullptr. Caller holds the store lock (queues are members).
+std::vector<int>* find_queue(std::vector<int>& download, std::vector<int>& seed, int id,
+                             std::size_t& index)
+{
+    for (std::size_t i = 0; i < download.size(); ++i)
+    {
+        if (download[i] == id) { index = i; return &download; }
+    }
+    for (std::size_t i = 0; i < seed.size(); ++i)
+    {
+        if (seed[i] == id) { index = i; return &seed; }
+    }
+    return nullptr;
+}
+} // namespace
+
+void TorrentStore::queue_move_top(std::vector<int> const& ids)
+{
+    // Process in reverse so a multi-id top keeps the input order.
+    for (auto it = ids.rbegin(); it != ids.rend(); ++it)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (metas_.find(*it) == metas_.end()) continue;
+        std::size_t index = 0;
+        auto* queue = find_queue(download_queue_, seed_queue_, *it, index);
+        if (!queue)
+        {
+            download_queue_.push_back(*it);
+            queue = &download_queue_;
+            index = download_queue_.size() - 1;
+        }
+        if (index == 0) continue;
+        auto const value = queue->at(index);
+        queue->erase(queue->begin() + static_cast<std::ptrdiff_t>(index));
+        queue->insert(queue->begin(), value);
+    }
+}
+
+void TorrentStore::queue_move_up(std::vector<int> const& ids)
+{
+    for (int id : ids)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (metas_.find(id) == metas_.end()) continue;
+        std::size_t index = 0;
+        auto* queue = find_queue(download_queue_, seed_queue_, id, index);
+        if (!queue)
+        {
+            download_queue_.push_back(id);
+            continue;
+        }
+        if (index == 0) continue;
+        std::swap((*queue)[index], (*queue)[index - 1]);
+    }
+}
+
+void TorrentStore::queue_move_down(std::vector<int> const& ids)
+{
+    for (int id : ids)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (metas_.find(id) == metas_.end()) continue;
+        std::size_t index = 0;
+        auto* queue = find_queue(download_queue_, seed_queue_, id, index);
+        if (!queue)
+        {
+            download_queue_.push_back(id);
+            continue;
+        }
+        if (index + 1 >= queue->size()) continue;
+        std::swap((*queue)[index], (*queue)[index + 1]);
+    }
+}
+
+void TorrentStore::queue_move_bottom(std::vector<int> const& ids)
+{
+    for (int id : ids)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (metas_.find(id) == metas_.end()) continue;
+        std::size_t index = 0;
+        auto* queue = find_queue(download_queue_, seed_queue_, id, index);
+        if (!queue)
+        {
+            download_queue_.push_back(id);
+            continue;
+        }
+        if (index + 1 >= queue->size()) continue;
+        auto const value = queue->at(index);
+        queue->erase(queue->begin() + static_cast<std::ptrdiff_t>(index));
+        queue->push_back(value);
+    }
+}
+
+void TorrentStore::reannounce(std::vector<int> const& ids)
+{
+    for (int const id : ids)
+    {
+        if (auto const found = handle(id))
+        {
+            found->force_reannounce();
+        }
+    }
+}
+
+bool TorrentStore::rename_path(int id, std::string const& path, std::string const& name)
+{
+    auto const found = handle(id);
+    if (!found || path.empty() || name.empty())
+    {
+        return false;
+    }
+    try
+    {
+        auto const info = found->torrent_file();
+        if (!info)
+        {
+            return false;
+        }
+        auto const& files = info->files();
+        // 1. Exact relative-path match (file_path with no save_path).
+        // 2. Fallback: a unique basename match, for clients that pass
+        //    only the file name.
+        int match = -1;
+        for (int i = 0; i < files.num_files(); ++i)
+        {
+            if (files.file_path(lt::file_index_t(i), "") == path)
+            {
+                match = i;
+                break;
+            }
+        }
+        if (match < 0)
+        {
+            int candidate = -1;
+            int count = 0;
+            for (int i = 0; i < files.num_files(); ++i)
+            {
+                if (files.file_name(lt::file_index_t(i)) == path)
+                {
+                    candidate = i;
+                    ++count;
+                }
+            }
+            if (count == 1)
+            {
+                match = candidate;
+            }
+        }
+        if (match < 0)
+        {
+            return false;
+        }
+        found->rename_file(lt::file_index_t(match), name);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+std::int64_t TorrentStore::files_added() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return files_added_;
+}
+
+std::int64_t TorrentStore::seconds_active() const
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - start_time_).count();
 }

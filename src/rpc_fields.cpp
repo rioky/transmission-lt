@@ -186,43 +186,140 @@ bool effective_transport(Settings const& settings, bool flag, std::string_view t
             || contains_transport(settings.preferred_transports, transport));
 }
 
-// Transmission status (0-6) from libtorrent state + flags.
-// Paused + auto_managed torrents are queued (wait states); paused
-// without auto_managed are stopped. checking_resume_data is treated
-// as checking (its queue variant is check wait).
-int transmission_status(libtorrent::torrent_status const& status)
+// Transmission status (0-6) from libtorrent state + the store's
+// queue state (meta.queued, refreshed by TorrentStore::metas()).
+// M3 simplification: paused -> 0; checking -> 2; queued (in a queue
+// past its active slot) -> 3 downloading / 5 seeding; otherwise
+// active -> 4 / 6. No check-wait (1) state: queued_for_checking
+// collapses to checking.
+int transmission_status(libtorrent::torrent_status const& status, TorrentMeta const& meta)
 {
     bool const paused = bool(status.flags & libtorrent::torrent_flags::paused);
-    bool const auto_managed = bool(status.flags & libtorrent::torrent_flags::auto_managed);
-    auto wait_or_stopped = [&](int wait_code)
+    if (paused)
     {
-        return paused ? (auto_managed ? wait_code : 0) : wait_code;
-    };
-#if defined(TORRENT_ABI_VERSION) && (TORRENT_ABI_VERSION == 1)
-    // queued_for_checking (value 0, deprecated enumerator).
-    if (static_cast<int>(status.state) == 0)
-    {
-        return 1;
+        return 0;
     }
-#endif
     switch (status.state)
     {
         case libtorrent::torrent_status::checking_files:
         case libtorrent::torrent_status::checking_resume_data:
-            return paused ? (auto_managed ? 1 : 0) : 2;
+            return 2;
         case libtorrent::torrent_status::seeding:
         case libtorrent::torrent_status::finished:
-            return wait_or_stopped(6);
+            return meta.queued ? 5 : 6;
         case libtorrent::torrent_status::downloading:
         case libtorrent::torrent_status::downloading_metadata:
-            return wait_or_stopped(4);
+            return meta.queued ? 3 : 4;
         default:
-            if (paused)
-            {
-                return auto_managed ? (status.is_seeding ? 5 : 3) : 0;
-            }
-            return status.is_seeding ? 6 : 4;
+            break;
     }
+#if defined(TORRENT_ABI_VERSION) && (TORRENT_ABI_VERSION == 1)
+    // queued_for_checking (value 0, deprecated enumerator).
+    if (static_cast<int>(status.state) == 0)
+    {
+        return 2;
+    }
+#endif
+    return (status.is_seeding || status.is_finished) ? (meta.queued ? 5 : 6)
+                                                     : (meta.queued ? 3 : 4);
+}
+
+std::string base64_encode(std::string_view binary)
+{
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((binary.size() + 2) / 3 * 4);
+    for (std::size_t i = 0; i < binary.size(); i += 3)
+    {
+        int const remaining = static_cast<int>(std::min<std::size_t>(3, binary.size() - i));
+        std::uint32_t const triple = (static_cast<std::uint32_t>(
+                                          static_cast<unsigned char>(binary[i])) << 16)
+            | (remaining > 1 ? static_cast<std::uint32_t>(
+                                   static_cast<unsigned char>(binary[i + 1])) << 8
+                             : 0)
+            | (remaining > 2 ? static_cast<std::uint32_t>(
+                                   static_cast<unsigned char>(binary[i + 2]))
+                             : 0);
+        out.push_back(alphabet[(triple >> 18) & 0x3f]);
+        out.push_back(alphabet[(triple >> 12) & 0x3f]);
+        out.push_back(remaining > 1 ? alphabet[(triple >> 6) & 0x3f] : '=');
+        out.push_back(remaining > 2 ? alphabet[triple & 0x3f] : '=');
+    }
+    return out;
+}
+
+// Host portion of a URL: after "://", up to the next '/' or ':'.
+std::string url_host(std::string_view url)
+{
+    std::size_t pos = url.find("://");
+    if (pos == std::string_view::npos)
+    {
+        return std::string(url);
+    }
+    pos += 3;
+    std::size_t const end = url.find_first_of("/:", pos);
+    return std::string(url.substr(pos, end == std::string_view::npos ? std::string_view::npos
+                                                                      : end - pos));
+}
+
+// Scrape URL derived from an announce URL: UDP trackers scrape at
+// the same URL; HTTP(S) trackers replace a trailing "/announce"
+// with "/scrape", otherwise append "/scrape".
+std::string scrape_url_for(std::string const& announce)
+{
+    if (announce.rfind("udp://", 0) == 0)
+    {
+        return announce;
+    }
+    static constexpr char suffix[] = "/announce";
+    if (announce.size() >= sizeof(suffix) - 1
+        && announce.compare(announce.size() - (sizeof(suffix) - 1),
+                            std::string_view(suffix).size(), std::string(suffix))
+            == 0)
+    {
+        return announce.substr(0, announce.size() - (sizeof(suffix) - 1)) + "/scrape";
+    }
+    return announce + "/scrape";
+}
+
+// Sets a nested-object field under both its snake_case name and its
+// camelCase spelling (nested objects are consumed by both dialects).
+void put_nested(nlohmann::json& obj, std::string const& snake, nlohmann::json value)
+{
+    obj[snake] = value;
+    std::string camel = to_camel(snake);
+    if (camel != snake)
+    {
+        obj[camel] = value;
+    }
+}
+
+// Transmission priority for a libtorrent download_priority_t raw
+// value: 0 (dont_download) and 1 (low) -> -1, 7 (top) -> 1, anything
+// else (2..6, incl. 4 default) -> 0. Wanted = raw != 0.
+int transmission_priority(std::uint8_t raw)
+{
+    if (raw == 7) return 1;
+    if (raw == 0 || raw == 1) return -1;
+    return 0;
+}
+
+// Epoch seconds for a libtorrent time_point32 on the (non-system)
+// clock_type clock, via its delta from now. 0 when unset / in the past.
+std::int64_t epoch_from_clock_time(libtorrent::time_point32 value)
+{
+    if (value == (libtorrent::time_point32::min)())
+    {
+        return 0;
+    }
+    auto const delta = std::chrono::duration_cast<std::chrono::seconds>(
+        value - libtorrent::clock_type::now());
+    if (delta.count() <= 0)
+    {
+        return 0;
+    }
+    return static_cast<std::int64_t>(std::time(nullptr)) + delta.count();
 }
 
 } // namespace
@@ -270,13 +367,9 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
         : (have_status && !status.save_path.empty() ? status.save_path : std::string{});
     std::int64_t const added_date = meta.added_date != 0 ? meta.added_date
         : (have_status ? static_cast<std::int64_t>(status.added_time) : 0);
-    // Store queue_position 0 means "not queued" (queue policy is a
-    // later milestone); a positive value is an own-queue position
-    // and wins, otherwise libtorrent's queue position is used.
-    std::int64_t const queue_position = meta.queue_position > 0
-        ? static_cast<std::int64_t>(meta.queue_position)
-        : (have_status ? static_cast<std::int64_t>(static_cast<int>(status.queue_position))
-                       : static_cast<std::int64_t>(meta.queue_position));
+    // Own queue position (TorrentStore refreshes meta on metas()):
+    // index in the download/seed queue, 0 when not queued.
+    std::int64_t const queue_position = static_cast<std::int64_t>(meta.queue_position);
 
     // Static torrent_info, when status() carried it.
     std::shared_ptr<const libtorrent::torrent_info> info;
@@ -328,9 +421,13 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
     // unlimited. Query each at most once, only when a limit field
     // for that direction is wanted; KiB values truncate raw / 1024
     // and encode unlimited as 0.
-    std::int64_t upload_limit_kib = 0;
-    bool upload_limited = false;
-    if (have_status && handle.is_valid()
+    // Own state wins when torrent-set stored a limit; otherwise fall
+    // back to the handle (B/s -> KiB/s truncated, -1 = 0 unlimited).
+    std::int64_t upload_limit_kib = meta.has_upload_limit
+        ? static_cast<std::int64_t>(meta.upload_limit < 0 ? 0 : meta.upload_limit)
+        : std::int64_t{0};
+    bool upload_limited = meta.has_upload_limit ? meta.upload_limited : false;
+    if (!meta.has_upload_limit && have_status && handle.is_valid()
         && (wants_field(fields, "upload_limit", {})
             || wants_field(fields, "upload_limited", {"upload_limit_enabled", "upload-limited-enabled"})))
     {
@@ -344,9 +441,11 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
         {
         }
     }
-    std::int64_t download_limit_kib = 0;
-    bool download_limited = false;
-    if (have_status && handle.is_valid()
+    std::int64_t download_limit_kib = meta.has_download_limit
+        ? static_cast<std::int64_t>(meta.download_limit < 0 ? 0 : meta.download_limit)
+        : std::int64_t{0};
+    bool download_limited = meta.has_download_limit ? meta.download_limited : false;
+    if (!meta.has_download_limit && have_status && handle.is_valid()
         && (wants_field(fields, "download_limit", {})
             || wants_field(fields, "download_limited", {"download_limit_enabled", "download-limited-enabled"})))
     {
@@ -417,6 +516,259 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
         }
     }
 
+    // --- nested objects (M3) ---------------------------------------
+    // Live tracker list: handle.trackers() (2.0.16 has no
+    // get_tracker_info(); announce_entry carries the live state).
+    std::vector<libtorrent::announce_entry> live_trackers;
+    if (have_status && handle.is_valid())
+    {
+        try
+        {
+            live_trackers = handle.trackers();
+        }
+        catch (...)
+        {
+        }
+    }
+    if (live_trackers.empty() && info)
+    {
+        live_trackers.assign(info->trackers().begin(), info->trackers().end());
+    }
+
+    nlohmann::json peers_json = nlohmann::json::array();
+    nlohmann::json peers_from_json = nlohmann::json::object();
+    {
+        nlohmann::json from;
+        for (auto const* key : {"from_cache", "from_dht", "from_holepunch", "from_incoming",
+                                "from_lpd", "from_ltep", "from_pex", "from_tracker"})
+        {
+            from[key] = std::int64_t{0};
+        }
+        peers_from_json = from;
+    }
+    if ((wants_field(fields, "peers", {}) || wants_field(fields, "peers_from", {})
+         || wants_field(fields, "peers_sending_to_us", {})
+         || wants_field(fields, "peers_getting_from_us", {}))
+        && have_status && handle.is_valid())
+    {
+        try
+        {
+            std::vector<libtorrent::peer_info> peers;
+            handle.get_peer_info(peers);
+            for (auto const& peer : peers)
+            {
+                if (peer.source & libtorrent::peer_info::dht) peers_from_json["from_dht"] = std::int64_t(peers_from_json["from_dht"].get<std::int64_t>() + 1);
+                if (peer.source & libtorrent::peer_info::pex) peers_from_json["from_pex"] = std::int64_t(peers_from_json["from_pex"].get<std::int64_t>() + 1);
+                if (peer.source & libtorrent::peer_info::lsd) peers_from_json["from_lpd"] = std::int64_t(peers_from_json["from_lpd"].get<std::int64_t>() + 1);
+                if (peer.source & libtorrent::peer_info::incoming) peers_from_json["from_incoming"] = std::int64_t(peers_from_json["from_incoming"].get<std::int64_t>() + 1);
+                if (peer.source & libtorrent::peer_info::tracker) peers_from_json["from_tracker"] = std::int64_t(peers_from_json["from_tracker"].get<std::int64_t>() + 1);
+                if (peer.flags & libtorrent::peer_info::holepunched) peers_from_json["from_holepunch"] = std::int64_t(peers_from_json["from_holepunch"].get<std::int64_t>() + 1);
+                // from_cache / from_ltep have no libtorrent source: stay 0.
+                bool const is_utp = bool(peer.flags & libtorrent::peer_info::utp_socket);
+                bool const is_encrypted = bool(peer.flags & libtorrent::peer_info::rc4_encrypted)
+                    || bool(peer.flags & libtorrent::peer_info::plaintext_encrypted)
+                    || bool(peer.flags & libtorrent::peer_info::ssl_socket);
+                bool const is_incoming = !(bool(peer.flags & libtorrent::peer_info::outgoing_connection))
+                    || bool(peer.source & libtorrent::peer_info::incoming);
+                std::string flag_str;
+                auto flag = [&flag_str](bool on, char c) { if (on) flag_str.push_back(c); };
+                flag(is_utp, 'u');
+                flag(is_encrypted, 'e');
+                flag(bool(peer.flags & libtorrent::peer_info::seed), 'S');
+                flag(bool(peer.flags & libtorrent::peer_info::choked), 'c');
+                flag(bool(peer.flags & libtorrent::peer_info::remote_choked), 'C');
+                flag(bool(peer.flags & libtorrent::peer_info::interesting), 'i');
+                flag(bool(peer.flags & libtorrent::peer_info::remote_interested), 'I');
+                flag(is_incoming, 'n');
+                flag(bool(peer.flags & libtorrent::peer_info::handshake), 'h');
+                flag(bool(peer.flags & libtorrent::peer_info::connecting), 'k');
+                nlohmann::json obj = nlohmann::json::object();
+                put_nested(obj, "address", peer.ip.address().to_string());
+                put_nested(obj, "port", static_cast<std::int64_t>(peer.ip.port()));
+                put_nested(obj, "peer_id", base64_encode(peer.pid.to_string()));
+                put_nested(obj, "client_name", peer.client);
+                put_nested(obj, "client", peer.client);
+                put_nested(obj, "flag_str", flag_str);
+                put_nested(obj, "flags", flag_str);
+                put_nested(obj, "progress", static_cast<double>(peer.progress));
+                put_nested(obj, "rate_to_client", static_cast<std::int64_t>(peer.payload_up_speed));
+                put_nested(obj, "rate_to_peer", static_cast<std::int64_t>(peer.payload_down_speed));
+                put_nested(obj, "bytes_to_client", peer.total_upload);
+                put_nested(obj, "bytes_to_peer", peer.total_download);
+                put_nested(obj, "client_is_choked", bool(peer.flags & libtorrent::peer_info::choked));
+                put_nested(obj, "peer_is_choked", bool(peer.flags & libtorrent::peer_info::remote_choked));
+                put_nested(obj, "client_is_interested", bool(peer.flags & libtorrent::peer_info::interesting));
+                put_nested(obj, "peer_is_interested", bool(peer.flags & libtorrent::peer_info::remote_interested));
+                put_nested(obj, "is_downloading_from", peer.payload_down_speed > 0
+                    || static_cast<int>(peer.downloading_piece_index) >= 0);
+                put_nested(obj, "is_uploading_to", peer.payload_up_speed > 0 || peer.upload_queue_length > 0);
+                put_nested(obj, "is_incoming", is_incoming);
+                put_nested(obj, "is_encrypted", is_encrypted);
+                put_nested(obj, "is_utp", is_utp);
+                put_nested(obj, "supports_holepunch", bool(peer.flags & libtorrent::peer_info::holepunched));
+                peers_json.push_back(std::move(obj));
+            }
+        }
+        catch (...)
+        {
+            peers_json = nlohmann::json::array();
+        }
+    }
+
+    nlohmann::json trackers_json = nlohmann::json::array();
+    nlohmann::json tracker_stats_json = nlohmann::json::array();
+    std::string tracker_list_text;
+    {
+        // Group by tier for tracker_list, preserving order.
+        if (wants_field(fields, "trackers", {}) || wants_field(fields, "tracker_stats", {})
+            || wants_field(fields, "tracker_list", {}))
+        {
+            int tier = -1;
+            for (std::size_t idx = 0; idx < live_trackers.size(); ++idx)
+            {
+                auto const& entry = live_trackers[idx];
+                nlohmann::json tracker = nlohmann::json::object();
+                put_nested(tracker, "announce", entry.url);
+                put_nested(tracker, "id", static_cast<std::int64_t>(idx));
+                put_nested(tracker, "scrape", scrape_url_for(entry.url));
+                put_nested(tracker, "sitename", url_host(entry.url));
+                put_nested(tracker, "tier", static_cast<std::int64_t>(entry.tier));
+                trackers_json.push_back(std::move(tracker));
+
+                nlohmann::json stats = nlohmann::json::object();
+                put_nested(stats, "announce", entry.url);
+                put_nested(stats, "id", static_cast<std::int64_t>(idx));
+                put_nested(stats, "scrape", scrape_url_for(entry.url));
+                put_nested(stats, "tier", static_cast<std::int64_t>(entry.tier));
+                put_nested(stats, "sitename", url_host(entry.url));
+                put_nested(stats, "host", url_host(entry.url));
+                // Live state lives in the first endpoint's v1 hash.
+                libtorrent::announce_infohash const* live = nullptr;
+                if (!entry.endpoints.empty())
+                {
+                    live = &entry.endpoints.front().info_hashes[libtorrent::protocol_version::V1];
+                }
+                bool const updating = live != nullptr && live->updating;
+                bool const succeeded = live != nullptr && live->fails == 0 && live->last_error == libtorrent::error_code{};
+                int announce_state = 0; // 0 none, 1 waiting, 2 working, 3 error
+                if (updating) announce_state = 1;
+                else if (live != nullptr && entry.verified) announce_state = 2;
+                else if (live != nullptr && live->fails > 0) announce_state = 3;
+                int scrape_state = (live != nullptr
+                    && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0)) ? 2 : 0;
+                std::int64_t next_announce = live != nullptr ? epoch_from_clock_time(live->next_announce) : 0;
+                put_nested(stats, "announce_state", static_cast<std::int64_t>(announce_state));
+                put_nested(stats, "scrape_state", static_cast<std::int64_t>(scrape_state));
+                put_nested(stats, "has_announced", entry.verified || (live != nullptr && live->start_sent));
+                put_nested(stats, "has_scraped", live != nullptr && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0));
+                put_nested(stats, "announce_last_time", std::int64_t{0});
+                put_nested(stats, "announce_last_start_time", std::int64_t{0});
+                put_nested(stats, "announce_last_succeeded", succeeded);
+                put_nested(stats, "announce_last_result", live != nullptr ? (live->message.empty() ? live->last_error.message() : live->message) : std::string{});
+                put_nested(stats, "announce_last_timed_out", false);
+                put_nested(stats, "announce_last_peer_count", std::int64_t{-1});
+                put_nested(stats, "scrape_last_time", std::int64_t{0});
+                put_nested(stats, "scrape_last_start_time", std::int64_t{0});
+                put_nested(stats, "scrape_last_succeeded", live != nullptr && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0));
+                put_nested(stats, "scrape_last_result", std::string{});
+                put_nested(stats, "scrape_last_timed_out", false);
+                put_nested(stats, "scrape_last_peer_count", std::int64_t{-1});
+                put_nested(stats, "next_announce_time", next_announce);
+                // No separate scrape timer in 2.0.16: reuse announce.
+                put_nested(stats, "next_scrape_time", next_announce);
+                put_nested(stats, "download_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_downloaded) : std::int64_t{-1});
+                put_nested(stats, "downloader_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_incomplete) : std::int64_t{-1});
+                put_nested(stats, "seeder_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_complete) : std::int64_t{-1});
+                put_nested(stats, "leecher_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_incomplete) : std::int64_t{-1});
+                put_nested(stats, "is_backup", entry.tier != 0);
+                tracker_stats_json.push_back(std::move(stats));
+
+                if (static_cast<int>(entry.tier) != tier)
+                {
+                    if (tier >= 0) tracker_list_text += "\n";
+                    tier = static_cast<int>(entry.tier);
+                }
+                tracker_list_text += entry.url;
+                tracker_list_text += "\n";
+            }
+            // Trim the trailing newline.
+            if (!tracker_list_text.empty() && tracker_list_text.back() == '\n')
+            {
+                tracker_list_text.pop_back();
+            }
+        }
+    }
+
+    // Files / file_stats / priorities / wanted / bytes_completed.
+    nlohmann::json files_json = nlohmann::json::array();
+    nlohmann::json file_stats_json = nlohmann::json::array();
+    nlohmann::json priorities_json = nlohmann::json::array();
+    nlohmann::json wanted_json = nlohmann::json::array();
+    nlohmann::json bytes_completed_json = nlohmann::json::array();
+    nlohmann::json webseeds_json = nlohmann::json::array();
+    nlohmann::json webseeds_ex_json = nlohmann::json::array();
+    if (info && (wants_field(fields, "files", {}) || wants_field(fields, "file_stats", {})
+                 || wants_field(fields, "priorities", {}) || wants_field(fields, "wanted", {})
+                 || wants_field(fields, "bytes_completed", {}) || wants_field(fields, "webseeds", {})
+                 || wants_field(fields, "webseeds_ex", {})))
+    {
+        std::vector<std::int64_t> progress;
+        std::vector<libtorrent::download_priority_t> priorities_raw;
+        if (have_status && handle.is_valid())
+        {
+            try { handle.file_progress(progress); } catch (...) { progress.clear(); }
+            try { priorities_raw = handle.get_file_priorities(); } catch (...) { priorities_raw.clear(); }
+        }
+        auto const& files = info->files();
+        std::int64_t const piece_size = info->piece_length();
+        for (int i = 0; i < files.num_files(); ++i)
+        {
+            auto const idx = libtorrent::file_index_t(i);
+            if (files.pad_file_at(idx))
+            {
+                continue;
+            }
+            std::int64_t const size = files.file_size(idx);
+            std::int64_t const offset = files.file_offset(idx);
+            std::int64_t const completed = (i >= 0 && static_cast<std::size_t>(i) < progress.size())
+                ? progress[static_cast<std::size_t>(i)] : std::int64_t{0};
+            std::uint8_t const raw = (static_cast<std::size_t>(i) < priorities_raw.size())
+                ? static_cast<std::uint8_t>(priorities_raw[static_cast<std::size_t>(i)]) : std::uint8_t{4};
+            std::int64_t begin_piece = piece_size > 0 ? offset / piece_size : 0;
+            std::int64_t end_piece = begin_piece;
+            if (size > 0 && piece_size > 0)
+            {
+                end_piece = (offset + size - 1) / piece_size;
+            }
+            nlohmann::json file = nlohmann::json::object();
+            put_nested(file, "name", files.file_path(idx, ""));
+            put_nested(file, "length", size);
+            put_nested(file, "bytes_completed", completed);
+            put_nested(file, "begin_piece", begin_piece);
+            put_nested(file, "end_piece", end_piece);
+            files_json.push_back(std::move(file));
+
+            nlohmann::json stat = nlohmann::json::object();
+            put_nested(stat, "bytes_completed", completed);
+            put_nested(stat, "wanted", raw != 0);
+            put_nested(stat, "priority", static_cast<std::int64_t>(transmission_priority(raw)));
+            file_stats_json.push_back(std::move(stat));
+
+            priorities_json.push_back(static_cast<std::int64_t>(transmission_priority(raw)));
+            wanted_json.push_back(raw != 0);
+            bytes_completed_json.push_back(completed);
+        }
+        for (auto const& seed : info->web_seeds())
+        {
+            webseeds_json.push_back(seed.url);
+            nlohmann::json ex = nlohmann::json::object();
+            put_nested(ex, "url", seed.url);
+            put_nested(ex, "is_downloading", false);
+            put_nested(ex, "download_bytes_per_second", std::int64_t{0});
+            webseeds_ex_json.push_back(std::move(ex));
+        }
+    }
+
     std::int64_t const have_valid = info
         ? std::min<std::int64_t>(static_cast<std::int64_t>(status.num_pieces)
                                  * static_cast<std::int64_t>(info->piece_length()),
@@ -440,6 +792,56 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
         }
     }
 
+    std::string magnet_link;
+    if (!info_hash.empty())
+    {
+        std::string lower_hash = info_hash;
+        for (auto& c : lower_hash) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        magnet_link = "magnet:?xt=urn:btih:" + lower_hash;
+        if (!name.empty())
+        {
+            // Minimal percent-encoding: space -> +, non-alphanumerics -> %XX.
+            std::string encoded;
+            static constexpr char hexd[] = "0123456789ABCDEF";
+            for (unsigned char c : name)
+            {
+                if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+                {
+                    encoded.push_back(static_cast<char>(c));
+                }
+                else if (c == ' ')
+                {
+                    encoded.push_back('+');
+                }
+                else
+                {
+                    encoded.push_back('%');
+                    encoded.push_back(hexd[c >> 4]);
+                    encoded.push_back(hexd[c & 0x0f]);
+                }
+            }
+            magnet_link += "&dn=" + encoded;
+        }
+        for (auto const& entry : live_trackers)
+        {
+            magnet_link += "&tr=";
+            for (unsigned char c : entry.url)
+            {
+                if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/')
+                {
+                    magnet_link.push_back(static_cast<char>(c));
+                }
+                else
+                {
+                    static constexpr char hexd[] = "0123456789ABCDEF";
+                    magnet_link.push_back('%');
+                    magnet_link.push_back(hexd[c >> 4]);
+                    magnet_link.push_back(hexd[c & 0x0f]);
+                }
+            }
+        }
+    }
+
     // --- entries -----------------------------------------------------
     // Exact: status counters/rates, all_time_*, is_* flags, handle
     // limits, meta id/name/hash/dir/labels/queue, torrent_info fields.
@@ -454,9 +856,9 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
     // (handle B/s -> KiB/s truncated), have_valid, is_stalled,
     // peers_sending/getting_from_us (payload-rate proxy),
     // seconds_downloading (active - finished), seconds_seeding.
-    // Placeholders: corrupt_ever 0, bandwidth_priority 0,
-    // announce_response "", recheck_progress (checking progress only),
-    // peers / trackers [] (nested objects are M2.1).
+    // Placeholders: corrupt_ever 0, announce_response "",
+    // recheck_progress (checking progress only), last_announce_time 0,
+    // seed_ratio/idle enforcement (stored, not swept yet).
     std::vector<Entry> entries;
     entries.push_back({"id", meta.id, {}});
     entries.push_back({"name", name, {}});
@@ -466,7 +868,7 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
     entries.push_back({"total_size", total_size, {}});
     entries.push_back({"percent_done", percent_done, {}});
     entries.push_back({"percent_complete", percent_complete, {}});
-    entries.push_back({"status", have_status ? transmission_status(status) : 0, {}});
+    entries.push_back({"status", have_status ? transmission_status(status, meta) : 0, {}});
     entries.push_back({"error", have_status && status.errc != libtorrent::error_code{} ? 6 : 0, {}});
     entries.push_back({"error_string",
                        have_status && status.errc != libtorrent::error_code{} ? status.errc.message()
@@ -491,9 +893,11 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
                                    : std::int64_t{0},
                        {}});
     entries.push_back({"peers_connected", have_status ? static_cast<std::int64_t>(status.num_peers) : std::int64_t{0}, {}});
-    std::int64_t const peer_limit = have_status
-        ? (status.connections_limit < 0 ? std::int64_t{0} : static_cast<std::int64_t>(status.connections_limit))
-        : std::int64_t{0};
+    std::int64_t const peer_limit = meta.has_peer_limit
+        ? static_cast<std::int64_t>(meta.peer_limit < 0 ? 0 : meta.peer_limit)
+        : (have_status
+            ? (status.connections_limit < 0 ? std::int64_t{0} : static_cast<std::int64_t>(status.connections_limit))
+            : std::int64_t{0});
     entries.push_back({"peer_limit", peer_limit, {}});
     entries.push_back({"max_connected_peers", peer_limit, {}});
     entries.push_back({"queue_position", queue_position, {}});
@@ -535,7 +939,25 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
     entries.push_back({"creator", info ? info->creator() : std::string{}, {}});
     entries.push_back({"date_created", info ? static_cast<std::int64_t>(info->creation_date()) : std::int64_t{0}, {}});
     entries.push_back({"corrupt_ever", std::int64_t{0}, {}});
-    entries.push_back({"bandwidth_priority", std::int64_t{0}, {}});
+    entries.push_back({"bandwidth_priority", static_cast<std::int64_t>(meta.bandwidth_priority), {}});
+    entries.push_back({"group", meta.group, {}});
+    entries.push_back({"seed_ratio_limit", meta.seed_ratio_limit, {}});
+    entries.push_back({"seed_ratio_mode", static_cast<std::int64_t>(meta.seed_ratio_mode), {}});
+    entries.push_back({"seed_idle_limit", static_cast<std::int64_t>(meta.seed_idle_limit), {}});
+    entries.push_back({"seed_idle_mode", static_cast<std::int64_t>(meta.seed_idle_mode), {}});
+    entries.push_back({"files", files_json, {}});
+    entries.push_back({"file_stats", file_stats_json, {}});
+    entries.push_back({"file_count", info ? static_cast<std::int64_t>(info->num_files()) : std::int64_t{0}, {}});
+    entries.push_back({"priorities", priorities_json, {}});
+    entries.push_back({"wanted", wanted_json, {}});
+    entries.push_back({"bytes_completed", bytes_completed_json, {}});
+    entries.push_back({"peers_from", peers_from_json, {}});
+    entries.push_back({"tracker_stats", tracker_stats_json, {}});
+    entries.push_back({"tracker_list", tracker_list_text, {}});
+    entries.push_back({"webseeds", webseeds_json, {}});
+    entries.push_back({"webseeds_ex", webseeds_ex_json, {}});
+    entries.push_back({"webseeds_sending_to_us", std::int64_t{0}, {}});
+    entries.push_back({"magnet_link", magnet_link, {}});
     entries.push_back({"announce_response", std::string{}, {}});
     entries.push_back({"recheck_progress",
                        have_status && (status.state == libtorrent::torrent_status::checking_files
@@ -557,12 +979,13 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
                        {}});
     entries.push_back({"seconds_seeding", have_status ? status.seeding_duration.count() : std::int64_t{0}, {}});
     entries.push_back({"done_date", have_status ? static_cast<std::int64_t>(status.completed_time) : std::int64_t{0}, {}});
-    entries.push_back({"honors_session_limits", true, {}});
+    entries.push_back({"honors_session_limits", meta.honors_session_limits, {}});
     entries.push_back({"sequential_download",
-                       have_status && bool(status.flags & libtorrent::torrent_flags::sequential_download),
+                       meta.sequential_download
+                           || (have_status && bool(status.flags & libtorrent::torrent_flags::sequential_download)),
                        {}});
-    entries.push_back({"peers", nlohmann::json::array(), {}});
-    entries.push_back({"trackers", nlohmann::json::array(), {}});
+    entries.push_back({"peers", peers_json, {}});
+    entries.push_back({"trackers", trackers_json, {}});
     entries.push_back({"manual_announce_time", std::int64_t{0}, {}});
 
     nlohmann::json out;

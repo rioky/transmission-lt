@@ -35,7 +35,22 @@ GUI (Qt/Gtk/web) comes last; the daemon + RPC are the product.
   `torrent-set` covers 6 key groups, `blocklist-*` placeholders,
   `session-stats` counters zeroed, no host-whitelist / anti-brute-force
   enforcement, `port-test` is 8.8.8.8:53 reachability.
-- M3+ — remaining RPC parity, resume files, scripts, port forwarding.
+- **M3 — full torrent-set, queues, nested torrent-get.** `torrent-set`
+  covers bandwidth priority, file priorities/wanted (array + legacy
+  maps), rate limits, seed ratio/idle, group, honors-session-limits,
+  sequential download and tracker list/add/remove/replace.
+  Own download/seed queues drive `queue_position` and status 3/5,
+  `queue-move-*` and `torrent-start-now`. Nested `files`,
+  `file_stats`, `peers`, `trackers` and `tracker_stats` are real
+  (from `file_progress()` / `get_file_priorities()` /
+  `get_peer_info()` / `handle.trackers()` in libtorrent 2.0.16).
+  `torrent-reannounce` and `torrent-rename-path` work; `session-stats`
+  reports session counters, `files_added` and `seconds_active`.
+  Simplifications: ratio/idle limits are stored but not yet enforced
+  by a sweep, blocklist loading and resume persistence are still
+  placeholders, and `tracker_stats` last/next scrape times reuse the
+  announce state (no separate scrape timer in 2.0.16).
+- M4+ — remaining RPC parity, resume files, scripts, port forwarding.
 
 ## Build
 
