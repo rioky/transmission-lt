@@ -728,9 +728,17 @@ bool RpcServer::running() const
 
 HttpResponse RpcServer::handle(HttpRequest const& req)
 {
-    // Match only the RPC path; strip any query string.
+    // Match the RPC path; strip any query string. Upstream stores
+    // `rpc-url` as a prefix ("/transmission/") and serves
+    // prefix + "rpc", while other clients store the full path
+    // ("/transmission/rpc") -- accept both spellings.
     std::string const path = req.path.substr(0, req.path.find('?'));
-    if (path != settings_.rpc_url)
+    std::string base = settings_.rpc_url;
+    while (!base.empty() && base.back() == '/')
+    {
+        base.pop_back();
+    }
+    if (path != base && path != base + "/rpc" && path != settings_.rpc_url)
     {
         HttpResponse response;
         response.status = 404;
@@ -750,8 +758,8 @@ HttpResponse RpcServer::handle(HttpRequest const& req)
     }
 
     // Optional HTTP Basic auth. Only when enabled and a username is
-    // configured. rpc_password is stored as-is in this build (not
-    // hashed), so it is compared verbatim.
+    // configured. Upstream stores `rpc-password` as a SHA1 hex digest
+    // (40 chars); a shorter stored value is compared verbatim.
     if (settings_.rpc_authentication_required && !settings_.rpc_username.empty())
     {
         bool ok = false;
@@ -761,8 +769,23 @@ HttpResponse RpcServer::handle(HttpRequest const& req)
             std::string const credentials = decode_base64_string(auth->substr(6));
             if (auto const colon = credentials.find(':'); colon != std::string::npos)
             {
-                ok = credentials.substr(0, colon) == settings_.rpc_username
-                    && credentials.substr(colon + 1) == settings_.rpc_password;
+                std::string const password = credentials.substr(colon + 1);
+                bool password_ok = password == settings_.rpc_password;
+                if (!password_ok && settings_.rpc_password.size() == 40
+                    && std::all_of(settings_.rpc_password.begin(), settings_.rpc_password.end(),
+                                   [](unsigned char c) { return std::isxdigit(c); }))
+                {
+                    libtorrent::sha1_hash const hashed(password);
+                    static constexpr char digits[] = "0123456789abcdef";
+                    std::string digest;
+                    for (unsigned char byte : hashed.to_string())
+                    {
+                        digest.push_back(digits[byte >> 4]);
+                        digest.push_back(digits[byte & 0x0f]);
+                    }
+                    password_ok = lowercased(digest) == lowercased(settings_.rpc_password);
+                }
+                ok = credentials.substr(0, colon) == settings_.rpc_username && password_ok;
             }
         }
         if (!ok)
