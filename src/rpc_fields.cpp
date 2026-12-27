@@ -257,6 +257,22 @@ std::string base64_encode(std::string_view binary)
     return out;
 }
 
+// `pieces` as upstream reports it: a base64 bitfield, MSB first,
+// one bit per piece (bit i = piece i, 1 = have).
+std::string pieces_base64(libtorrent::torrent_status const& status)
+{
+    std::size_t const count = status.num_pieces;
+    std::string bytes((count + 7) / 8, '\0');
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        if (status.pieces.get_bit(libtorrent::piece_index_t(static_cast<std::int32_t>(i))))
+        {
+            bytes[i / 8] = static_cast<char>(bytes[i / 8] | (1u << (7 - (i % 8))));
+        }
+    }
+    return base64_encode(bytes);
+}
+
 // Host portion of a URL: after "://", up to the next '/' or ':'.
 std::string url_host(std::string_view url)
 {
@@ -1020,6 +1036,13 @@ nlohmann::json torrent_get_json(
     entries.push_back({"peers", peers_json, {}});
     entries.push_back({"trackers", trackers_json, {}});
     entries.push_back({"manual_announce_time", std::int64_t{0}, {}});
+    entries.push_back({"edit_date", meta.edit_date, {}});
+    entries.push_back({"start_date", meta.start_date, {}});
+    entries.push_back({"source", meta.source, {}});
+    entries.push_back({"torrent_file", meta.torrent_file.string(), {}});
+    entries.push_back({"sequential_download_from_piece",
+                       static_cast<std::int64_t>(meta.sequential_download_from_piece), {}});
+    entries.push_back({"pieces", have_status ? pieces_base64(status) : std::string{}, {}});
 
     nlohmann::json out;
     emit(entries, fields, out);

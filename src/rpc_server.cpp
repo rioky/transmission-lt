@@ -70,6 +70,15 @@ bool get_bool_arg(nlohmann::json const& args, std::string const& key, bool fallb
     return fallback;
 }
 
+std::optional<bool> get_bool_arg_opt(nlohmann::json const& args, std::string const& key)
+{
+    if (auto const* value = arg_find(args, key); value != nullptr && value->is_boolean())
+    {
+        return value->get<bool>();
+    }
+    return std::nullopt;
+}
+
 // Integer argument as std::optional<int>; nullopt when absent or
 // not a JSON number. Out-of-int-range values are clamped.
 std::optional<int> get_int_arg(nlohmann::json const& args, std::string const& key)
@@ -976,7 +985,10 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
     if (normalized == "torrent-add")
     {
         std::vector<std::string> const labels = get_string_vector_arg(arguments, "labels");
-        bool const paused = get_bool_arg(arguments, "paused", false);
+        // Without an explicit `paused`, start-added-torrents decides.
+        bool const paused = arg_find(arguments, "paused") != nullptr
+            ? get_bool_arg(arguments, "paused", false)
+            : !settings_.start_added_torrents;
         std::optional<std::filesystem::path> download_dir;
         if (auto const dir = get_string_arg(arguments, "download-dir"); dir.has_value())
         {
@@ -1004,6 +1016,11 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         {
             outcome = store_.add_magnet(*filename, paused, download_dir);
         }
+        else if (auto const filename = get_string_arg(arguments, "filename");
+                 filename.has_value() && std::filesystem::is_regular_file(*filename))
+        {
+            outcome = store_.add_file(std::filesystem::path(*filename), paused, download_dir);
+        }
         else
         {
             return nlohmann::json{{"torrent-added", false}};
@@ -1012,9 +1029,53 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         {
             return nlohmann::json{{"torrent-added", false}};
         }
-        if (!outcome->duplicate && !labels.empty())
+        if (!outcome->duplicate)
         {
-            store_.set_labels(*outcome->id, labels);
+            if (!labels.empty())
+            {
+                store_.set_labels(*outcome->id, labels);
+            }
+            // Per-torrent options that only make sense on a fresh add.
+            if (auto const peer_limit = get_int_arg(arguments, "peer-limit"); peer_limit.has_value())
+            {
+                store_.set_peer_limit(*outcome->id, *peer_limit);
+            }
+            if (auto const priority = get_int_arg(arguments, "bandwidth-priority"); priority.has_value())
+            {
+                store_.set_bandwidth_priority(*outcome->id, *priority);
+            }
+            else if (auto const priority = get_int_arg(arguments, "bandwidth_priority"); priority.has_value())
+            {
+                store_.set_bandwidth_priority(*outcome->id, *priority);
+            }
+            if (auto const seq = get_bool_arg_opt(arguments, "sequential-download"); seq.has_value())
+            {
+                store_.set_sequential_download(*outcome->id, *seq);
+            }
+            if (auto const from = get_int_arg(arguments, "sequential-download-from-piece"); from.has_value())
+            {
+                store_.set_sequential_download_from_piece(*outcome->id, *from);
+            }
+            for (auto const& index : get_int_vector_arg(arguments, "files-wanted"))
+            {
+                store_.set_files_wanted(*outcome->id, {index}, true);
+            }
+            for (auto const& index : get_int_vector_arg(arguments, "files-unwanted"))
+            {
+                store_.set_files_wanted(*outcome->id, {index}, false);
+            }
+            for (auto const& index : get_int_vector_arg(arguments, "priority-high"))
+            {
+                store_.set_file_priority(*outcome->id, {index}, 1);
+            }
+            for (auto const& index : get_int_vector_arg(arguments, "priority-low"))
+            {
+                store_.set_file_priority(*outcome->id, {index}, -1);
+            }
+            for (auto const& index : get_int_vector_arg(arguments, "priority-normal"))
+            {
+                store_.set_file_priority(*outcome->id, {index}, 0);
+            }
         }
         // Upstream shape: {"torrent-added": {"hashString", "id",
         // "name"}} or {"torrent-duplicate": {...}} (not a bare bool).
@@ -1197,6 +1258,14 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             {
                 store_.set_sequential_download(id, *sequential);
             }
+            if (auto const from = get_int_arg(arguments, "sequential-download-from-piece"); from.has_value())
+            {
+                store_.set_sequential_download_from_piece(id, *from);
+            }
+            if (auto const position = get_int_arg(arguments, "queue-position"); position.has_value())
+            {
+                store_.queue_move_to(id, *position);
+            }
             if (auto const* value = arg_find(arguments, "labels");
                 value != nullptr && value->is_array())
             {
@@ -1266,8 +1335,6 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
                     }
                 }
             }
-            // queue_position is owned by the queue-move methods, not
-            // torrent-set in this build.
         }
         return empty_arguments();
     }

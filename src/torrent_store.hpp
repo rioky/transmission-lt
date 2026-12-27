@@ -54,6 +54,12 @@ struct TorrentMeta
     bool has_upload_limit = false;
     int peer_limit = 0; // as reported by the handle when unset
     bool has_peer_limit = false;
+    // M8 state.
+    std::int64_t edit_date = 0; // last torrent-set / add time (epoch)
+    std::int64_t start_date = 0; // last start time (epoch), 0 if never
+    std::string source; // "magnet" / "metainfo" / "file", "" on restore
+    std::filesystem::path torrent_file; // saved .torrent in resume_dir
+    int sequential_download_from_piece = -1; // -1 = unset
 };
 
 // TorrentStore is a registry of torrents on top of Engine: it assigns
@@ -178,6 +184,13 @@ public:
     void set_seed_idle(int id, int limit_minutes, int mode);
     void set_group(int id, std::string const& group);
     void set_sequential_download(int id, bool enabled);
+    // Sequential download starting at `piece` (-1 = from the start,
+    // the torrent-set / torrent-add default). Stored and reported;
+    // the handle flag is toggled on, piece deadlines are left to
+    // libtorrent's sequential mode.
+    void set_sequential_download_from_piece(int id, int piece);
+    // Moves a torrent to `position` (clamped) within its own queue.
+    void queue_move_to(int id, int position);
     void set_download_limit(int id, int kibs, bool enabled);
     void set_download_limited(int id, bool enabled);
     void set_upload_limit(int id, int kibs, bool enabled);
@@ -254,6 +267,11 @@ private:
     void on_store_alert(libtorrent::alert const* alert);
     void write_torrents_json(std::vector<TorrentMeta> const& snapshot);
     void load_stats();
+    // Stamps meta.edit_date with the current epoch (caller may or
+    // may not hold mutex_ -- this one takes it).
+    void record_edit(int id);
+    // Runs a script_torrent_* script with TR_TORRENT_* env vars.
+    void run_script(std::filesystem::path const& script, int id);
     std::filesystem::path resume_dir_;
     std::thread sweep_thread_;
     std::atomic<bool> sweep_running_{false};

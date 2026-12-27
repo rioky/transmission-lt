@@ -1184,6 +1184,118 @@ void test_m7()
     std::cout << "m7 OK\n";
 }
 
+void test_m8()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m8-cfg";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m8-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    settings.default_trackers = "udp://default.example:1337/announce";
+    settings.start_added_torrents = false;
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+
+    // Default trackers are appended; start_added_torrents=false
+    // pauses an add without an explicit `paused`.
+    auto add = rpc_call(port, session_id, "torrent-add",
+        {{"filename", "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc&dn=M8+Default"},
+         {"peer-limit", 9}, {"bandwidth-priority", 1},
+         {"sequential-download-from-piece", 5}});
+    int const tid = add["torrent-added"]["id"].get<int>();
+    auto got = get_torrent(port, session_id, tid,
+        {"status", "peerLimit", "bandwidthPriority", "sequentialDownloadFromPiece",
+         "trackers", "source", "editDate", "pieces"});
+    assert(got["status"] == 0);
+    assert(got["peerLimit"] == 9);
+    assert(got["bandwidthPriority"] == 1);
+    assert(got["sequentialDownloadFromPiece"] == 5);
+    assert(got["source"] == "magnet");
+    assert(got["editDate"].get<std::int64_t>() > 0);
+    assert(got["pieces"].is_string());
+    bool has_default = false;
+    for (auto const& tracker : got["trackers"])
+    {
+        if (tracker.value("announce", std::string{}) == "udp://default.example:1337/announce")
+        {
+            has_default = true;
+        }
+    }
+    assert(has_default);
+
+    // torrent-set queue-position moves within the queue.
+    int const second = add_magnet_paused(port, session_id,
+        "dddddddddddddddddddddddddddddddddddddddd", "M8+Second");
+    rpc_call(port, session_id, "torrent-start",
+             {{"ids", nlohmann::json::array({tid, second})}});
+    assert(get_torrent(port, session_id, tid, {"queuePosition"})["queuePosition"] == 0);
+    assert(get_torrent(port, session_id, second, {"queuePosition"})["queuePosition"] == 1);
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({second})}, {"queue-position", 0}});
+    assert(get_torrent(port, session_id, second, {"queuePosition"})["queuePosition"] == 0);
+    assert(get_torrent(port, session_id, tid, {"queuePosition"})["queuePosition"] == 1);
+
+    server.stop();
+    engine.stop();
+
+    // script-torrent-added runs on add (async alert; poll briefly).
+    {
+        auto const resume_dir = std::filesystem::temp_directory_path() / "transmission-lt-m8-resume";
+        std::filesystem::remove_all(resume_dir, ec);
+        auto const out_file = resume_dir / "script-out.txt";
+        auto const script_file = resume_dir / "added-script.bat";
+        std::filesystem::create_directories(resume_dir);
+        {
+            std::ofstream out(script_file);
+#if defined(_WIN32)
+            out << "@echo %TR_TORRENT_ID% > \"" << out_file.string() << "\"\n";
+#else
+            out << "#!/bin/sh\necho \"$TR_TORRENT_ID\" > \"" << out_file.string() << "\"\n";
+#endif
+        }
+        std::error_code perm_ec;
+        std::filesystem::permissions(script_file,
+            std::filesystem::perms::owner_all | std::filesystem::perms::group_read
+                | std::filesystem::perms::others_read,
+            std::filesystem::perm_options::replace, perm_ec);
+        Settings script_settings = quiet_settings();
+        script_settings.download_dir = download_dir;
+        script_settings.script_torrent_added_enabled = true;
+        script_settings.script_torrent_added_filename = script_file.string();
+        Engine script_engine(script_settings);
+        TorrentStore script_store(script_engine, script_settings, resume_dir);
+        script_engine.start();
+        auto const outcome = script_store.add_magnet(
+            "magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee&dn=M8+Script",
+            /*paused=*/true, std::nullopt);
+        assert(outcome.id.has_value());
+        bool ran = false;
+        for (int i = 0; i < 40 && !ran; ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            ran = std::filesystem::exists(out_file);
+        }
+        assert(ran);
+        script_engine.stop();
+        std::filesystem::remove_all(resume_dir, ec);
+    }
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m8 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -1207,6 +1319,7 @@ int main()
     test_m5();
     test_m6();
     test_m7();
+    test_m8();
 #if defined(_WIN32)
     WSACleanup();
 #endif
