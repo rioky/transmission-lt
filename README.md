@@ -50,6 +50,13 @@ GUI (Qt/Gtk/web) comes last; the daemon + RPC are the product.
   by a sweep, blocklist loading and resume persistence are still
   placeholders, and `tracker_stats` last/next scrape times reuse the
   announce state (no separate scrape timer in 2.0.16).
+- **M3.1 - `torrent-add` shape + Linux.** `torrent-add` now returns the
+   upstream object `{"torrent-added": {"hashString", "id", "name"}}`
+   (and `torrent-duplicate` likewise) instead of a bare `bool`; verified
+   against Transmission 4.1.4 on the live daemon. Builds and passes
+   4/4 ctest with GCC 16 on Arch (system OpenSSL, no MinGW OpenSSL
+   fetch), plus a live loopback smoke test (add / torrent-set /
+   session-stats / remove).
 - M4+ — remaining RPC parity, resume files, scripts, port forwarding.
 
 ## Build
