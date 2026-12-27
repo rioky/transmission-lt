@@ -276,4 +276,6 @@ if(ENABLE_LIBTORRENT)
   add_executable(rpc_server_test tests/rpc_server_test.cpp)
   target_link_libraries(rpc_server_test PRIVATE rpc)
   add_test(NAME rpc_server_test COMMAND rpc_server_test)
+
+  install(TARGETS transmission-lt RUNTIME DESTINATION bin)
 endif()

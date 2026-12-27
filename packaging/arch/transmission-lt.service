@@ -1,0 +1,26 @@
+[Unit]
+Description=Transmission-compatible RPC daemon (libtorrent)
+Wants=network-online.target
+After=network-online.target
+Documentation=https://git.rioky.net/Reki/transmission-lt
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/transmission-lt --config-dir %h/.config/transmission-lt
+Restart=on-failure
+RestartSec=5
+Slice=background.slice
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-write
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=default.target
