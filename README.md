@@ -23,10 +23,18 @@ GUI (Qt/Gtk/web) comes last; the daemon + RPC are the product.
   `docs/rpc-parity.md` inventories all 24 RPC methods and the
   `torrent-get` / `session-get` fields. Tests pass with MinGW/clang
   and `ENABLE_LIBTORRENT=OFF` (MSVC).
-- M2 — HTTP RPC server: `session-get`, `session-set`, `torrent-get`,
-  `torrent-add`/`torrent-start`/`torrent-stop`/`torrent-pause`,
-  `torrent-remove`, `torrent-verify`, `torrent-set`, `port-test`,
-  `free-space`, `blocklist-*`.
+- **M2 — HTTP RPC server.** Raw-socket `HttpServer` (Winsock/POSIX, one
+  request per connection), `RpcServer` with the session-id 409
+  handshake, optional Basic auth, all 24 methods, and `TorrentStore`
+  assigning sequential ids from 1 (default save path = explicit,
+  else `incomplete_dir` when enabled, else `download_dir`).
+  `session-set` writes through to `settings.json`. The `transmission-lt`
+  daemon serves until SIGINT/SIGTERM, then saves settings.
+  Verified: 4/4 ctest pass with MinGW/clang (loopback-only tests).
+  Simplifications: `recently-active` returns all torrents,
+  `torrent-set` covers 6 key groups, `blocklist-*` placeholders,
+  `session-stats` counters zeroed, no host-whitelist / anti-brute-force
+  enforcement, `port-test` is 8.8.8.8:53 reachability.
 - M3+ — remaining RPC parity, resume files, scripts, port forwarding.
 
 ## Build

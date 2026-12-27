@@ -1,0 +1,133 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <libtorrent/session_status.hpp>
+#include <libtorrent/torrent_handle.hpp>
+
+#include "settings.hpp"
+#include "torrent_store.hpp"
+
+// torrent-get / session-get field mapping (docs/rpc-parity.md §2-3).
+//
+// torrent_get_json() builds one torrent object from a live
+// libtorrent::torrent_handle (status() / limits / peer info) plus the
+// server-side state in TorrentMeta. session_get_json() maps Settings
+// plus a libtorrent::session_status snapshot onto the session-get
+// fields (its signature has no `fields` list, so it always returns
+// every implemented field). torrent_get_json() takes a `fields` list;
+// an empty list returns every implemented field, unknown names are
+// ignored. When `fields` is non-empty, each requested name is emitted
+// verbatim (so callers may use the snake_case, hyphenated or
+// camelCase spelling of a field); when it is empty, each field is
+// emitted under all three spellings plus the extra aliases listed
+// below.
+//
+// Requires the default libtorrent ABI (TORRENT_ABI_VERSION == 1, i.e.
+// TORRENT_NO_DEPRECATE not defined): torrent_status::flags /
+// session_status only exist there in 2.0.16.
+//
+// Units: per-torrent and session speeds in torrent-get / session-get
+// are KiB/s where Transmission uses KiB/s (limits) and bytes/s where
+// it uses bytes/s (rates); session download_speed / upload_speed are
+// bytes/s from session_status. `fields` handling and the per-field
+// exact / approximate / omitted notes are in the .cpp and below.
+//
+// TorrentMeta is defined in torrent_store.hpp (included above):
+//   int id;                                  // own sequential id
+//   libtorrent::sha1_hash info_hash;         // get_best(): v1, or
+//                                             // truncated v2
+//   bool has_info_hash;                      // info_hash is valid
+//   std::string name;                        // fallback name when
+//                                             // status() has none
+//   std::filesystem::path download_dir;      // fallback download
+//                                             // dir (empty = use
+//                                             // status.save_path)
+//   std::vector<std::string> labels;
+//   std::int64_t added_date;                 // unix seconds,
+//                                             // 0 = unknown (then
+//                                             // status.added_time)
+//   int queue_position;                       // 0 = not queued in
+//                                             // the store; > 0 wins
+//                                             // over status, 0 falls
+//                                             // back to
+//                                             // status.queue_position
+// No other meta state (limits, ratios, peer limit, ...) is consulted:
+// those come from the handle / status (see .cpp notes).
+
+// One torrent object for torrent-get. `handle` is queried via
+// status() (default flags: includes name, save_path, torrent_file,
+// pieces and last_seen_complete); the handle getters for limits /
+// peer info / piece availability are only called when the matching
+// field is requested (or `fields` is empty). An invalid handle or a
+// throwing status() falls back to `meta` and zero values.
+//
+// Implemented (primary snake_case names; hyphenated / camelCase
+// spellings are accepted as aliases):
+//   id, name, info_hash (alias hash_string), download_dir,
+//   total_size, percent_done, percent_complete, status, error,
+//   error_string, rate_download, rate_upload, uploaded_ever,
+//   downloaded_ever, upload_ratio, total_uploaded, total_downloaded,
+//   seeders, leechers, peers_connected, peer_limit,
+//   max_connected_peers, queue_position, labels, added_date (alias
+//   time_added), activity_date, last_announce_time,
+//   next_announce_time, left_until_done, eta, availability,
+//   upload_limit, upload_limited (alias upload_limit_enabled),
+//   download_limit, download_limited (alias download_limit_enabled),
+//   metadata_percent_complete, is_finished, is_stalled, is_private,
+//   piece_count, piece_size, have_valid, comment, creator,
+//   date_created, corrupt_ever, bandwidth_priority,
+//   announce_response, recheck_progress, size_when_done,
+//   desired_available, peers_sending_to_us, peers_getting_from_us,
+//   seconds_downloading, seconds_seeding, done_date,
+//   honors_session_limits, sequential_download, peers (empty array),
+//   trackers (empty array), manual_announce_time.
+// Omitted (M2 / nested, see docs/rpc-parity.md): first_seen, files,
+// file_stats, file_count, priorities, wanted, bytes_completed,
+// peers_from, tracker_stats, tracker_list, webseeds, webseeds_ex,
+// webseeds_sending_to_us, magnet_link, group, torrent_file,
+// seed_ratio_*, seed_idle_*, start_date, edit_date, eta_idle,
+// have_unchecked, recheck details beyond progress, source.
+// `status` mapping: 0 stopped, 1 check wait, 2 checking,
+// 3 download wait, 4 downloading, 5 seed wait, 6 seeding (derived
+// from state + paused / auto_managed flags + is_seeding).
+nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
+                                TorrentMeta const& meta,
+                                std::vector<std::string> const& fields);
+
+// One session object for session-get, from Settings plus a
+// session_status snapshot (for download_speed / upload_speed) and
+// the caller's torrent count. Implemented (primary hyphenated
+// names; snake_case / camelCase accepted as aliases):
+//   version, rpc-version (19), rpc-version-minimum (14, aliases
+//   minimum-rpc-version / min-rpc-version), rpc-version-semver
+//   ("6.1.0"), download-dir, peer-port, dht-enabled, utp-enabled
+//   (effective: flag && preferred_transports), tcp-enabled
+//   (effective, same), encryption, speed-limit-down/up (+enabled),
+//   seed-ratio-limit/limited, peer-limit-global/per-torrent,
+//   cache-size-mib (alias cache-size-mb), queue sizes / enabled,
+//   preallocation, preferred-transports, proxy-url (null when
+//   unset), rpc-enabled, rpc-port, rpc-url, rpc-whitelist (+enabled),
+//   rpc-authentication-required, rpc-username, rpc-host-whitelist
+//   (+enabled), rpc-bind-address, anti-brute-force-enabled /
+//   threshold, alt-speed-* (7), download-queue-enabled,
+//   seed-queue-enabled, incomplete-dir (+enabled), lpd-enabled,
+//   pex-enabled, port-forwarding-enabled, blocklist-enabled /
+//   blocklist-size (0, no loaded list yet) / blocklist-url,
+//   message-level, umask, idle-seeding-limit (+enabled),
+//   rename-partial-files, reqq, sequential-download,
+//   start-added-torrents, trash-original-torrent-files,
+//   default-trackers, script-*-enabled / filename (6),
+//   download-speed, upload-speed (bytes/s from session_status),
+//   active-torrent-count (aliases torrent-count / torrent_count;
+//   the count passed in -- no active/paused split in the signature).
+// Omitted (need state the signature does not carry): config-dir,
+// session-id, download-dir-free-space (statvfs), current-stats,
+// units, rpc-password (hash, settings.json only).
+nlohmann::json session_get_json(Settings const& settings,
+                                libtorrent::session_status const& status,
+                                std::size_t torrent_count);

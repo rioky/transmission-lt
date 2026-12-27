@@ -259,4 +259,21 @@ if(ENABLE_LIBTORRENT)
   add_executable(engine_test tests/engine_test.cpp)
   target_link_libraries(engine_test PRIVATE engine)
   add_test(NAME engine_test COMMAND engine_test)
+
+  add_library(rpc src/http_server.cpp src/rpc_fields.cpp src/torrent_store.cpp src/rpc_server.cpp)
+  target_include_directories(rpc PUBLIC src)
+  target_link_libraries(rpc PUBLIC engine settings)
+  if(WIN32)
+    target_link_libraries(rpc PUBLIC ws2_32)
+  endif()
+
+  target_link_libraries(transmission-lt PRIVATE rpc)
+
+  add_executable(http_server_test tests/http_server_test.cpp)
+  target_link_libraries(http_server_test PRIVATE rpc)
+  add_test(NAME http_server_test COMMAND http_server_test)
+
+  add_executable(rpc_server_test tests/rpc_server_test.cpp)
+  target_link_libraries(rpc_server_test PRIVATE rpc)
+  add_test(NAME rpc_server_test COMMAND rpc_server_test)
 endif()

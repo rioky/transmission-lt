@@ -1,0 +1,97 @@
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX // keep min/max macros out of windows.h (std::min, ::max())
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/socket.h>
+#endif
+
+// One parsed HTTP request. Header names are lower-cased; `path` has
+// any "?query" stripped. `body` holds exactly Content-Length bytes.
+struct HttpRequest
+{
+    std::string method;
+    std::string path; // path without query string
+    std::map<std::string, std::string> headers; // keys lower-cased
+    std::string body;
+};
+
+struct HttpResponse
+{
+    int status = 200;
+    std::map<std::string, std::string> headers;
+    std::string body;
+
+    // JSON body with Content-Type: application/json.
+    static HttpResponse json(nlohmann::json const& doc, int status = 200);
+};
+
+// Minimal HTTP/1.1 server on raw sockets (Winsock2 on Windows, POSIX
+// sockets elsewhere). One accept thread, one thread per connection,
+// one request per connection, always "Connection: close".
+//
+// Port 0 lets the OS pick an ephemeral port (see actual_port());
+// an empty bind_address means "0.0.0.0" (IPv4 only for now).
+class HttpServer
+{
+public:
+    using Handler = std::function<HttpResponse(HttpRequest const&)>;
+
+    HttpServer(int port, std::string bind_address, Handler handler);
+    ~HttpServer();
+
+    HttpServer(HttpServer const&) = delete;
+    HttpServer& operator=(HttpServer const&) = delete;
+    HttpServer(HttpServer&&) = delete;
+    HttpServer& operator=(HttpServer&&) = delete;
+
+    // Bind, listen and spawn the accept thread. No-op while running.
+    // Throws std::runtime_error on bind/listen failure.
+    void start();
+    // Idempotent: wake accept() with shutdown(), join every thread,
+    // close the listen socket.
+    void stop();
+
+    int actual_port() const;
+    bool running() const;
+
+private:
+#if defined(_WIN32)
+    using Socket = SOCKET;
+    static constexpr Socket kInvalidSocket = INVALID_SOCKET;
+#else
+    using Socket = int;
+    static constexpr Socket kInvalidSocket = -1;
+#endif
+
+    void accept_loop(Socket listen_socket, Handler handler);
+    void handle_connection(Socket client, Handler handler);
+
+    int port_;
+    std::string bind_address_;
+    Handler handler_;
+
+    Socket listen_socket_ = kInvalidSocket;
+    int actual_port_ = 0;
+    std::atomic<bool> running_{false};
+    std::thread accept_thread_;
+    std::vector<std::thread> workers_;
+    std::mutex workers_mutex_;
+};

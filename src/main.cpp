@@ -1,17 +1,32 @@
 // transmission-lt: Transmission-compatible RPC server on libtorrent.
 //
-// M0: load/save settings.json (Transmission-compatible), print the
-// effective settings as JSON. The libtorrent session and HTTP server
-// land in M1/M2.
+// M2: load settings.json (Transmission-compatible), start the
+// libtorrent Engine + HTTP RPC server, serve until SIGINT/SIGTERM.
+// Torrent resume files / restore on startup land in a later milestone.
 
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string_view>
+#include <thread>
 
+#include "engine.hpp"
+#include "rpc_server.hpp"
 #include "settings.hpp"
+#include "torrent_store.hpp"
 
 namespace
 {
+
+std::atomic<bool> g_stop_requested{false};
+
+void on_signal(int)
+{
+    g_stop_requested.store(true);
+}
 
 void print_usage(char const* argv0)
 {
@@ -62,6 +77,9 @@ int main(int argc, char const* argv[])
     if (!loaded)
     {
         std::cerr << "no settings.json in " << config_dir << ", using defaults\n";
+        // The daemon defaults rpc-enabled to true (upstream
+        // daemon.cc app_defaults_map); the bare struct default is false.
+        settings.rpc_enabled = true;
     }
     else
     {
@@ -74,9 +92,50 @@ int main(int argc, char const* argv[])
         return 0;
     }
 
-    std::cerr << "transmission-lt M0: settings only, server not started yet\n"
-              << "  rpc: " << settings.rpc_url << " on " << settings.rpc_bind_address
-              << ':' << settings.rpc_port << '\n'
-              << "  download-dir: " << settings.download_dir << '\n';
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+
+    std::unique_ptr<RpcServer> rpc;
+    if (settings.rpc_enabled)
+    {
+        rpc = std::make_unique<RpcServer>(engine, store, settings, config_dir);
+    }
+
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+
+    engine.start();
+    if (rpc)
+    {
+        rpc->start();
+        std::cerr << "transmission-lt: RPC " << settings.rpc_url << " on "
+                  << settings.rpc_bind_address << ':' << rpc->actual_port() << '\n';
+    }
+    else
+    {
+        std::cerr << "transmission-lt: RPC disabled (rpc-enabled=false)\n";
+    }
+    std::cerr << "  download-dir: " << settings.download_dir << '\n'
+              << "  Ctrl+C to stop\n";
+
+    while (!g_stop_requested.load())
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+
+    if (rpc)
+    {
+        rpc->stop();
+    }
+    engine.stop();
+    try
+    {
+        settings.save_to_file(config_dir);
+    }
+    catch (std::exception const& e)
+    {
+        std::cerr << "could not save settings: " << e.what() << '\n';
+    }
+    std::cerr << "transmission-lt stopped\n";
     return 0;
 }

@@ -19,6 +19,10 @@ Settings quiet_settings()
     s.lpd_enabled = false;
     s.port_forwarding_enabled = false;
     s.peer_port_random_on_start = true;
+    // Loopback only: a 0.0.0.0 listen makes Windows Firewall / PortMaster
+    // prompt for every new exe path (build-lt\engine_test.exe, ...).
+    s.bind_address_ipv4 = "127.0.0.1";
+    s.bind_address_ipv6 = "::1";
     return s;
 }
 
