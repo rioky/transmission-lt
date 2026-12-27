@@ -777,6 +777,29 @@ HttpResponse RpcServer::handle(HttpRequest const& req)
             nlohmann::json{{"result", "success"}, {"arguments", nlohmann::json::object()}}, 400);
     }
 
+    if (doc.is_array())
+    {
+        // Batch: one response object per element (notifications in
+        // the batch have no "id" and get no entry of their own).
+        nlohmann::json responses = nlohmann::json::array();
+        for (auto const& element : doc)
+        {
+            if (element.is_object())
+            {
+                auto const single = respond_to(element);
+                if (single.status != 204)
+                {
+                    responses.push_back(nlohmann::json::parse(single.body));
+                }
+            }
+        }
+        return HttpResponse::json(responses, 200);
+    }
+    return respond_to(doc);
+}
+
+HttpResponse RpcServer::respond_to(nlohmann::json const& doc)
+{
     std::string method;
     nlohmann::json arguments = nlohmann::json::object();
     if (doc.is_object())
@@ -806,6 +829,22 @@ HttpResponse RpcServer::handle(HttpRequest const& req)
     {
         args = empty_arguments();
     }
+    bool const jsonrpc = doc.is_object() && doc.contains("jsonrpc");
+    if (jsonrpc)
+    {
+        // JSON-RPC 2.0: result is the arguments object itself;
+        // no "id" means a notification -> HTTP 204, empty body.
+        if (!doc.contains("id"))
+        {
+            return HttpResponse::json(nlohmann::json::object(), 204);
+        }
+        nlohmann::json response;
+        response["jsonrpc"] = "2.0";
+        response["result"] = args;
+        response["error"] = nullptr;
+        response["id"] = doc["id"];
+        return HttpResponse::json(response, 200);
+    }
     nlohmann::json response;
     response["result"] = "success";
     response["arguments"] = args;
@@ -820,8 +859,27 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
 
     if (normalized == "session-get")
     {
-        return session_get_json(settings_, engine_.session().status(),
-                                store_.metas().size(), store_.blocklist_size());
+        std::vector<std::string> fields;
+        if (auto it = arguments.find("fields"); it != arguments.end() && it->is_array())
+        {
+            for (auto const& field : *it)
+            {
+                if (field.is_string())
+                {
+                    fields.push_back(field.get<std::string>());
+                }
+            }
+        }
+        std::size_t active = 0;
+        for (auto const& handle : store_.all_handles())
+        {
+            if (!handle.is_paused())
+            {
+                ++active;
+            }
+        }
+        return session_get_json(settings_, engine_.session().status(), fields, active,
+                                store_.blocklist_size(), session_id_, config_dir_);
     }
 
     if (normalized == "session-set")
@@ -883,6 +941,34 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
                 continue; // skip metas whose handle is invalid
             }
             torrents.push_back(torrent_get_json(*handle, *found->second, fields, &tracker_times));
+        }
+        if (auto it = arguments.find("format"); it != arguments.end() && it->is_string()
+            && it->get<std::string>() == "table")
+        {
+            // Table format: first row is the requested field names
+            // (only those present in the rendered objects), then one
+            // array of values per torrent.
+            std::vector<std::string> header;
+            for (auto const& requested : fields)
+            {
+                if (torrents.empty() || torrents.front().contains(requested))
+                {
+                    header.push_back(requested);
+                }
+            }
+            nlohmann::json table = nlohmann::json::array();
+            table.push_back(nlohmann::json(header));
+            for (auto const& torrent : torrents)
+            {
+                nlohmann::json row = nlohmann::json::array();
+                for (auto const& field : header)
+                {
+                    auto const found = torrent.find(field);
+                    row.push_back(found != torrent.end() ? *found : nlohmann::json(nullptr));
+                }
+                table.push_back(std::move(row));
+            }
+            return nlohmann::json{{"torrents", std::move(table)}};
         }
         return nlohmann::json{{"torrents", torrents}};
     }

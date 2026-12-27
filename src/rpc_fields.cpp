@@ -1026,19 +1026,17 @@ nlohmann::json torrent_get_json(
     return out;
 }
 
-nlohmann::json session_get_json(Settings const& settings,
-                                libtorrent::session_status const& status,
-                                std::size_t torrent_count,
-                                std::size_t blocklist_size)
+nlohmann::json session_get_json(
+    Settings const& settings, libtorrent::session_status const& status,
+    std::vector<std::string> const& fields, std::size_t torrent_count,
+    std::size_t blocklist_size, std::string const& session_id,
+    std::filesystem::path const& config_dir)
 {
-    // No `fields` parameter in this signature: always all fields.
-    std::vector<std::string> const fields;
     // Exact: straight Settings copies (KiB/s, minutes, flags) and
     // the constants. Approximate / derived: tcp/utp-enabled
-    // (effective, see effective_transport), blocklist-size 0,
-    // active-torrent-count (the count passed in; no active/paused
-    // split), download/upload-speed (session_status B/s rates,
-    // ABI 1 only). umask is returned as the stored integer (decimal
+    // (effective, see effective_transport), active-torrent-count
+    // (the count passed in), download/upload-speed (session_status
+    // B/s rates). umask is returned as the stored integer (decimal
     // rendering of the usual octal value, as in settings.json).
     std::vector<Entry> entries;
     entries.push_back({"version", std::string{"transmission-lt 0.1.0"}, {}});
@@ -1126,6 +1124,28 @@ nlohmann::json session_get_json(Settings const& settings,
     entries.push_back({"upload-speed", static_cast<std::int64_t>(status.upload_rate), {}});
     entries.push_back({"active-torrent-count", static_cast<std::int64_t>(torrent_count),
                        {"torrent-count", "torrent_count"}});
+    entries.push_back({"config-dir", config_dir.string(), {}});
+    entries.push_back({"session-id", session_id, {}});
+    {
+        std::int64_t free_space = -1;
+        std::error_code ec;
+        auto const info = std::filesystem::space(settings.download_dir, ec);
+        if (!ec)
+        {
+            free_space = static_cast<std::int64_t>(info.available);
+        }
+        entries.push_back({"download-dir-free-space", free_space, {}});
+    }
+    entries.push_back({"units",
+                       nlohmann::json{
+                           {"speed_units", {"B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s"}},
+                           {"size_units", {"B", "KiB", "MiB", "GiB", "TiB", "PiB"}},
+                           {"memory_units", {"B", "KiB", "MiB", "GiB", "TiB", "PiB"}},
+                           {"speed_bytes", std::int64_t{1000}},
+                           {"size_bytes", std::int64_t{1024}},
+                           {"memory_bytes", std::int64_t{1024}},
+                       },
+                       {}});
 
     nlohmann::json out;
     emit(entries, fields, out);

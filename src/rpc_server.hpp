@@ -68,6 +68,12 @@ private:
 
     HttpResponse handle(HttpRequest const& req);
 
+    // Answers one request object (legacy {"method","arguments"} or
+    // JSON-RPC 2.0 {"jsonrpc","method","params","id"}); notifications
+    // (JSON-RPC without "id") answer HTTP 204. Batch arrays are
+    // expanded by handle() into one respond_to() per element.
+    HttpResponse respond_to(nlohmann::json const& doc);
+
     // Dispatches one method. Returns the value that goes under
     // "arguments" in the response object (an object, possibly empty
     // for unknown methods). Never throws for unknown keys/methods.

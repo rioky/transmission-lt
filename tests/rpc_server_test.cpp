@@ -1098,6 +1098,92 @@ void test_m6()
     std::cout << "m6 OK\n";
 }
 
+void test_m7()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m7-cfg";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m7-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+
+    // JSON-RPC 2.0: result is the arguments object itself, id echoed.
+    {
+        auto resp = http_post(port, session_id,
+            {{"jsonrpc", "2.0"}, {"method", "session-get"},
+             {"params", {{"fields", nlohmann::json::array({"version", "rpc-version"})}}}, {"id", 42}});
+        assert(resp.status == 200);
+        auto doc = nlohmann::json::parse(resp.body);
+        assert(doc["jsonrpc"] == "2.0");
+        assert(doc["id"] == 42);
+        assert(doc["result"].contains("version"));
+        assert(doc["result"].contains("rpc-version"));
+        assert(!doc["result"].contains("arguments"));
+    }
+    // JSON-RPC notification (no id) -> HTTP 204.
+    {
+        auto resp = http_post(port, session_id,
+            {{"jsonrpc", "2.0"}, {"method", "session-get"}, {"params", nlohmann::json::object()}});
+        assert(resp.status == 204);
+    }
+    // Batch: array of requests -> array of responses.
+    {
+        auto resp = http_post(port, session_id,
+            nlohmann::json::array({
+                {{"method", "session-get"}, {"arguments", nlohmann::json::object()}},
+                {{"jsonrpc", "2.0"}, {"method", "session-stats"},
+                 {"params", nlohmann::json::object()}, {"id", "stats"}},
+            }));
+        assert(resp.status == 200);
+        auto doc = nlohmann::json::parse(resp.body);
+        assert(doc.is_array() && doc.size() == 2);
+        assert(doc[0]["result"] == "success");
+        assert(doc[1]["id"] == "stats");
+        assert(doc[1]["result"].contains("current_stats"));
+    }
+    // session-get field filter + getter-only fields.
+    {
+        auto resp = rpc_call(port, session_id, "session-get",
+            {{"fields", nlohmann::json::array({"config-dir", "session-id", "units", "active-torrent-count"})}});
+        assert(resp.contains("config-dir"));
+        assert(resp["session-id"] == session_id);
+        assert(resp["units"]["speed_bytes"] == 1000);
+        assert(resp["units"]["size_bytes"] == 1024);
+        assert(!resp.contains("version")); // filtered out
+    }
+    // torrent-get format:"table": header row + value rows.
+    {
+        int const tid = add_magnet_paused(port, session_id,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "M7+Table");
+        auto resp = rpc_call(port, session_id, "torrent-get",
+            {{"ids", nlohmann::json::array({tid})},
+             {"fields", nlohmann::json::array({"id", "name", "status"})},
+             {"format", "table"}});
+        assert(resp["torrents"].is_array() && resp["torrents"].size() == 2);
+        assert(resp["torrents"][0] == nlohmann::json::array({"id", "name", "status"}));
+        assert(resp["torrents"][1][0] == tid);
+        assert(resp["torrents"][1][1] == "M7 Table");
+    }
+    server.stop();
+    engine.stop();
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m7 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -1120,6 +1206,7 @@ int main()
     test_m4();
     test_m5();
     test_m6();
+    test_m7();
 #if defined(_WIN32)
     WSACleanup();
 #endif

@@ -134,10 +134,13 @@ nlohmann::json torrent_get_json(
 //   download-speed, upload-speed (bytes/s from session_status),
 //   active-torrent-count (aliases torrent-count / torrent_count;
 //   the count passed in -- no active/paused split in the signature).
-// Omitted (need state the signature does not carry): config-dir,
-// session-id, download-dir-free-space (statvfs), current-stats,
-// units, rpc-password (hash, settings.json only).
-nlohmann::json session_get_json(Settings const& settings,
-                                libtorrent::session_status const& status,
-                                std::size_t torrent_count,
-                                std::size_t blocklist_size = 0);
+// `fields` filters the output (empty = all implemented fields, under
+// every spelling, via emit()). `torrent_count` is the active
+// (non-paused) torrent count. `session_id` / `config_dir` feed the
+// getter-only fields of the same names. download-dir-free-space is
+// statvfs'd from settings.download_dir; units is a constant object.
+nlohmann::json session_get_json(
+    Settings const& settings, libtorrent::session_status const& status,
+    std::vector<std::string> const& fields, std::size_t torrent_count,
+    std::size_t blocklist_size = 0, std::string const& session_id = {},
+    std::filesystem::path const& config_dir = {});
