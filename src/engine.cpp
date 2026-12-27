@@ -1,0 +1,150 @@
+#include "engine.hpp"
+
+#include <chrono>
+#include <utility>
+#include <vector>
+
+#include "settings_map.hpp"
+
+#include <libtorrent/session.hpp>
+
+namespace lt = ::libtorrent;
+
+Engine::Engine(Settings const& settings)
+    : settings_(settings)
+{
+    // The settings_pack carries listen_interfaces (peer_port + bind
+    // addresses, via settings_map), so the session opens its listen
+    // sockets itself; no separate listen_on() calls are needed.
+    // Default extensions (DHT, LSD, UPnP, NAT-PMP, ...) are kept.
+    session_ = std::make_unique<lt::session>(make_settings_pack(settings_));
+}
+
+Engine::~Engine()
+{
+    stop();
+}
+
+void Engine::start()
+{
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (running_.load())
+    {
+        return;
+    }
+    running_.store(true);
+    alert_thread_ = std::thread(&Engine::alert_loop, this);
+}
+
+void Engine::stop()
+{
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (!alert_thread_.joinable())
+    {
+        running_.store(false);
+        return;
+    }
+    if (alert_thread_.get_id() == std::this_thread::get_id())
+    {
+        // Called from the alert handler: do not join ourselves.
+        // The loop exits after this dispatch returns; a later
+        // stop() from another thread joins it.
+        running_.store(false);
+        return;
+    }
+    running_.store(false);
+    // wait_for_alert() wakes within 100 ms; the loop drains any
+    // alerts queued before exiting (see the final pop in
+    // alert_loop). Join before pausing so the session stays
+    // responsive while the last alerts are dispatched.
+    alert_thread_.join();
+    session_->pause();
+    session_->abort();
+}
+
+void Engine::apply_settings(Settings const& settings)
+{
+    settings_ = settings;
+    // apply_settings() is thread-safe and re-applies
+    // listen_interfaces (peer_port / bind addresses), so a port
+    // change while running re-opens the listen sockets without
+    // extra listen_on() calls.
+    session_->apply_settings(make_settings_pack(settings_));
+}
+
+libtorrent::session& Engine::session()
+{
+    return *session_;
+}
+
+libtorrent::session const& Engine::session() const
+{
+    return *session_;
+}
+
+bool Engine::running() const
+{
+    return running_.load();
+}
+
+void Engine::set_alert_handler(std::function<void(libtorrent::alert const*)> handler)
+{
+    std::lock_guard<std::mutex> lock(handler_mutex_);
+    handler_ = std::move(handler);
+}
+
+void Engine::alert_loop()
+{
+    while (running_.load())
+    {
+        // Short timeout is the wakeup mechanism: stop() just flips
+        // running_, no condition variable needed.
+        session_->wait_for_alert(std::chrono::milliseconds{100});
+        // Alert pointers are valid only until the next pop_alerts(),
+        // so dispatch synchronously inside the loop.
+        std::vector<libtorrent::alert*> alerts;
+        session_->pop_alerts(&alerts);
+        for (libtorrent::alert* alert : alerts)
+        {
+            dispatch(alert);
+        }
+    }
+    // Drain alerts queued while the last wait_for_alert() slept.
+    std::vector<libtorrent::alert*> alerts;
+    session_->pop_alerts(&alerts);
+    for (libtorrent::alert* alert : alerts)
+    {
+        dispatch(alert);
+    }
+}
+
+void Engine::dispatch(libtorrent::alert const* alert)
+{
+    std::function<void(libtorrent::alert const*)> handler;
+    {
+        std::lock_guard<std::mutex> lock(handler_mutex_);
+        handler = handler_;
+    }
+    // Unknown alerts are not special-cased: with no handler set
+    // they are simply dropped. The handler switches on
+    // alert->type() (state_changed_alert, torrent_finished_alert,
+    // ...); a type-based pre-filter here can be added in M2 if the
+    // Engine needs one.
+    if (handler)
+    {
+        handler(alert);
+    }
+}
+
+// M2 extension points (not implemented yet):
+//   * add_torrent / remove_torrent / find_handle(torrent_info):
+//     build lt::add_torrent_params (save_path from
+//     download_dir / incomplete_dir, preallocation, seed ratio,
+//     upload_slots, max_connections), call session::add_torrent(),
+//     and react to add_torrent_alert / state_changed_alert via the
+//     alert handler installed with set_alert_handler().
+//   * resume-data handling on shutdown: save_resume_data_alert /
+//     write_resume_data_alert, using session::save_resume_data().
+//   * pause/resume: lt::torrent_handle::pause() / resume() and
+//     session::pause() / resume() (resume() is currently only
+//     used implicitly; stop() uses pause()+abort()).

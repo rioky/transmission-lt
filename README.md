@@ -15,7 +15,14 @@ GUI (Qt/Gtk/web) comes last; the daemon + RPC are the product.
   with upstream defaults, unknown keys preserved, `--print-settings`.
   Verified with MSVC and MinGW/clang (Windows); code is plain
   std + nlohmann/json, so GCC on Linux should build unchanged.
-- M1 — libtorrent session + settings mapping (next).
+- **M1 — libtorrent session.** FetchContent: libtorrent 2.0.16 +
+  Boost 1.88 + OpenSSL 3.5.10 (MinGW/Windows; system deps used when
+  available). `Engine` wraps `libtorrent::session` with an alert
+  thread; `settings_map` maps `settings.json` onto
+  `libtorrent::settings_pack` (verified against 2.0 headers).
+  `docs/rpc-parity.md` inventories all 24 RPC methods and the
+  `torrent-get` / `session-get` fields. Tests pass with MinGW/clang
+  and `ENABLE_LIBTORRENT=OFF` (MSVC).
 - M2 — HTTP RPC server: `session-get`, `session-set`, `torrent-get`,
   `torrent-add`/`torrent-start`/`torrent-stop`/`torrent-pause`,
   `torrent-remove`, `torrent-verify`, `torrent-set`, `port-test`,

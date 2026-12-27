@@ -1,0 +1,487 @@
+#include "settings_map.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace
+{
+
+// KiB/s (Settings) -> bytes/s (libtorrent), clamped to int range.
+int kibs_to_bps(std::uint32_t kib_per_second)
+{
+    auto const value = static_cast<std::uint64_t>(kib_per_second) * 1024ULL;
+    return value > static_cast<std::uint64_t>(std::numeric_limits<int>::max())
+        ? std::numeric_limits<int>::max()
+        : static_cast<int>(value);
+}
+
+int clamp_int(std::int64_t value)
+{
+    return static_cast<int>(std::clamp<std::int64_t>(
+        value, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+}
+
+// Case-insensitive membership test for preferred_transports
+// (values are spelled "utp" / "tcp").
+bool contains_transport(std::vector<std::string> const& transports, char const* wanted)
+{
+    for (auto const& transport : transports)
+    {
+        bool equal = transport.size() == std::string_view(wanted).size();
+        for (std::size_t i = 0; equal && i < transport.size(); ++i)
+        {
+            auto const a = static_cast<unsigned char>(transport[i]);
+            auto const b = static_cast<unsigned char>(wanted[i]);
+            equal = std::tolower(a) == std::tolower(b);
+        }
+        if (equal)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string to_lower(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (auto const ch : text)
+    {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+int hex_value(char ch)
+{
+    if (ch >= '0' && ch <= '9')
+    {
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f')
+    {
+        return ch - 'a' + 10;
+    }
+    if (ch >= 'A' && ch <= 'F')
+    {
+        return ch - 'A' + 10;
+    }
+    return -1;
+}
+
+// Percent-decodes userinfo (e.g. "user%40name"). A '+' stays a
+// literal '+' (this is userinfo, not form encoding) and a malformed
+// '%' sequence is kept verbatim.
+std::string percent_decode(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();)
+    {
+        if (text[i] == '%' && i + 2 < text.size() && hex_value(text[i + 1]) >= 0 && hex_value(text[i + 2]) >= 0)
+        {
+            out.push_back(static_cast<char>(hex_value(text[i + 1]) * 16 + hex_value(text[i + 2])));
+            i += 3;
+        }
+        else
+        {
+            out.push_back(text[i]);
+            ++i;
+        }
+    }
+    return out;
+}
+
+bool parse_port(std::string_view text, int& port)
+{
+    if (text.empty())
+    {
+        return false;
+    }
+    for (auto const ch : text)
+    {
+        if (ch < '0' || ch > '9')
+        {
+            return false;
+        }
+    }
+    int value = 0;
+    auto const result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc() || result.ptr != text.data() + text.size() || value < 1 || value > 65535)
+    {
+        return false;
+    }
+    port = value;
+    return true;
+}
+
+struct ParsedProxy
+{
+    int type = static_cast<int>(libtorrent::settings_pack::none);
+    std::string host;
+    int port = 0;
+    std::string username;
+    std::string password;
+    bool hostnames_via_proxy = false;
+};
+
+// Parses "[user[:password]@]host[:port]" after a scheme. Returns
+// false on a missing scheme/host or a bad port; the scheme decides
+// proxy_type and the default port (http 80, https 443, socks 1080).
+bool parse_proxy_url(std::string_view url, ParsedProxy& out)
+{
+    auto const scheme_end = url.find("://");
+    if (scheme_end == std::string_view::npos)
+    {
+        return false;
+    }
+    auto const scheme = to_lower(url.substr(0, scheme_end));
+    auto const rest = url.substr(scheme_end + 3);
+    if (rest.empty())
+    {
+        return false;
+    }
+
+    // Authority ends at the first '/', '?' or '#'.
+    auto const authority_end = rest.find_first_of("/?#");
+    auto const authority = authority_end == std::string_view::npos ? rest : rest.substr(0, authority_end);
+    if (authority.empty())
+    {
+        return false;
+    }
+
+    std::string_view hostport = authority;
+    std::string username;
+    std::string password;
+    bool has_userinfo = false;
+    if (auto const at = authority.rfind('@'); at != std::string_view::npos)
+    {
+        has_userinfo = true;
+        auto const userinfo = authority.substr(0, at);
+        hostport = authority.substr(at + 1);
+        if (hostport.empty())
+        {
+            return false;
+        }
+        if (auto const colon = userinfo.find(':'); colon != std::string_view::npos)
+        {
+            username = percent_decode(userinfo.substr(0, colon));
+            password = percent_decode(userinfo.substr(colon + 1));
+        }
+        else
+        {
+            username = percent_decode(userinfo);
+        }
+    }
+    if (hostport.empty())
+    {
+        return false;
+    }
+
+    std::string host;
+    int port = -1; // -1 = scheme default, filled in below
+    if (hostport.front() == '[')
+    {
+        // Bracketed IPv6 literal: [::1] or [::1]:port
+        auto const close = hostport.find(']');
+        if (close == std::string_view::npos)
+        {
+            return false;
+        }
+        host = std::string(hostport.substr(1, close - 1));
+        auto const remainder = hostport.substr(close + 1);
+        if (!remainder.empty())
+        {
+            if (remainder.front() != ':' || !parse_port(remainder.substr(1), port))
+            {
+                return false;
+            }
+        }
+    }
+    else if (auto const colon = hostport.find(':'); colon != std::string_view::npos)
+    {
+        if (colon == hostport.rfind(':'))
+        {
+            // Exactly one colon: host:port (a bare port may be omitted).
+            host = std::string(hostport.substr(0, colon));
+            auto const port_text = hostport.substr(colon + 1);
+            if (!port_text.empty() && !parse_port(port_text, port))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            // Multiple colons without brackets: a bare IPv6 literal.
+            host = std::string(hostport);
+        }
+    }
+    else
+    {
+        host = std::string(hostport);
+    }
+    if (host.empty())
+    {
+        return false;
+    }
+
+    int default_port = 0;
+    if (scheme == "socks4" || scheme == "socks4a")
+    {
+        out.type = static_cast<int>(libtorrent::settings_pack::socks4);
+        out.hostnames_via_proxy = false;
+        default_port = 1080;
+    }
+    else if (scheme == "socks5" || scheme == "socks5h")
+    {
+        out.type = has_userinfo && !username.empty()
+            ? static_cast<int>(libtorrent::settings_pack::socks5_pw)
+            : static_cast<int>(libtorrent::settings_pack::socks5);
+        out.hostnames_via_proxy = true;
+        default_port = 1080;
+    }
+    else if (scheme == "http" || scheme == "https")
+    {
+        // libtorrent has no separate https proxy type; https is
+        // treated as http and the default port is the only difference.
+        out.type = has_userinfo && !username.empty()
+            ? static_cast<int>(libtorrent::settings_pack::http_pw)
+            : static_cast<int>(libtorrent::settings_pack::http);
+        out.hostnames_via_proxy = true;
+        default_port = scheme == "https" ? 443 : 80;
+    }
+    else
+    {
+        return false;
+    }
+
+    out.host = host;
+    out.port = port == -1 ? default_port : port;
+    out.username = std::move(username);
+    out.password = std::move(password);
+    return true;
+}
+
+std::string format_endpoint(std::string const& address, int port)
+{
+    // IPv6 literals (anything containing ':') need brackets in
+    // listen_interfaces / outgoing_interfaces.
+    if (address.find(':') != std::string::npos)
+    {
+        return "[" + address + "]:" + std::to_string(port);
+    }
+    return address + ":" + std::to_string(port);
+}
+
+} // namespace
+
+std::string build_listen_interfaces(const Settings& settings)
+{
+    int const port = settings.peer_port_random_on_start ? 0 : static_cast<int>(settings.peer_port);
+    // An empty bind address means "all interfaces" for that family.
+    auto const ipv4 = settings.bind_address_ipv4.empty() ? std::string("0.0.0.0") : settings.bind_address_ipv4;
+    auto const ipv6 = settings.bind_address_ipv6.empty() ? std::string("::") : settings.bind_address_ipv6;
+    return format_endpoint(ipv4, port) + "," + format_endpoint(ipv6, port);
+}
+
+bool should_allocate_all_files(const Settings& settings)
+{
+    return settings.preallocation == "full";
+}
+
+void apply_alt_speed(libtorrent::settings_pack& pack, const Settings& settings)
+{
+    int upload_bps = 0;
+    int download_bps = 0;
+    if (settings.alt_speed_enabled)
+    {
+        upload_bps = kibs_to_bps(settings.alt_speed_up);
+        download_bps = kibs_to_bps(settings.alt_speed_down);
+    }
+    else
+    {
+        upload_bps = settings.speed_limit_up_enabled ? kibs_to_bps(settings.speed_limit_up) : 0;
+        download_bps = settings.speed_limit_down_enabled ? kibs_to_bps(settings.speed_limit_down) : 0;
+    }
+    pack.set_int(libtorrent::settings_pack::upload_rate_limit, upload_bps);
+    pack.set_int(libtorrent::settings_pack::download_rate_limit, download_bps);
+}
+
+void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& settings)
+{
+    // --- listen / bind -------------------------------------------------
+    // peer_port (or 0 for an OS-chosen port when random on start) and
+    // bind_address_ipv4/ipv6, per family. listen_interfaces takes
+    // effect when the pack is applied; changing it on a live session
+    // re-opens the sockets.
+    pack.set_str(libtorrent::settings_pack::listen_interfaces, build_listen_interfaces(settings));
+    if (!settings.bind_address_ipv4.empty() || !settings.bind_address_ipv6.empty())
+    {
+        // Pin outgoing TCP connections to the same addresses.
+        std::string outgoing;
+        for (auto const* address : { &settings.bind_address_ipv4, &settings.bind_address_ipv6 })
+        {
+            if (!address->empty())
+            {
+                if (!outgoing.empty())
+                {
+                    outgoing += ',';
+                }
+                outgoing += *address;
+            }
+        }
+        pack.set_str(libtorrent::settings_pack::outgoing_interfaces, outgoing);
+    }
+
+    // --- transports ------------------------------------------------------
+    // utp_enabled / tcp_enabled, intersected with
+    // preferred_transports (an empty list disables nothing).
+    bool const want_utp = settings.utp_enabled
+        && (settings.preferred_transports.empty() || contains_transport(settings.preferred_transports, "utp"));
+    bool const want_tcp = settings.tcp_enabled
+        && (settings.preferred_transports.empty() || contains_transport(settings.preferred_transports, "tcp"));
+    pack.set_bool(libtorrent::settings_pack::enable_outgoing_utp, want_utp);
+    pack.set_bool(libtorrent::settings_pack::enable_incoming_utp, want_utp);
+    pack.set_bool(libtorrent::settings_pack::enable_outgoing_tcp, want_tcp);
+    pack.set_bool(libtorrent::settings_pack::enable_incoming_tcp, want_tcp);
+
+    // --- discovery / port forwarding ------------------------------------
+    // port_forwarding_enabled is Transmission's combined UPnP+NAT-PMP.
+    pack.set_bool(libtorrent::settings_pack::enable_dht, settings.dht_enabled);
+    pack.set_bool(libtorrent::settings_pack::enable_lsd, settings.lpd_enabled);
+    pack.set_bool(libtorrent::settings_pack::enable_upnp, settings.port_forwarding_enabled);
+    pack.set_bool(libtorrent::settings_pack::enable_natpmp, settings.port_forwarding_enabled);
+
+    // --- announce_ip -----------------------------------------------------
+    // Only meaningful when enabled; clear it otherwise so re-applying
+    // a pack does not leave a stale value behind.
+    if (settings.announce_ip_enabled && !settings.announce_ip.empty())
+    {
+        pack.set_str(libtorrent::settings_pack::announce_ip, settings.announce_ip);
+    }
+    else
+    {
+        pack.set_str(libtorrent::settings_pack::announce_ip, std::string{});
+    }
+
+    // --- encryption --------------------------------------------------------
+    // required: encrypted only. preferred: encrypted first, plain
+    // fallback. tolerated: plain outgoing, encrypted incoming
+    // accepted. Unknown spellings fall back to "preferred".
+    if (settings.encryption == "required")
+    {
+        pack.set_int(libtorrent::settings_pack::out_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_forced));
+        pack.set_int(libtorrent::settings_pack::in_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_forced));
+    }
+    else if (settings.encryption == "tolerated")
+    {
+        pack.set_int(libtorrent::settings_pack::out_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_disabled));
+        pack.set_int(libtorrent::settings_pack::in_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_enabled));
+    }
+    else
+    {
+        pack.set_int(libtorrent::settings_pack::out_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_enabled));
+        pack.set_int(libtorrent::settings_pack::in_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_enabled));
+    }
+    pack.set_int(libtorrent::settings_pack::allowed_enc_level, static_cast<int>(libtorrent::settings_pack::pe_both));
+    pack.set_bool(libtorrent::settings_pack::announce_crypto_support, true);
+
+    // --- peer limits -------------------------------------------------------
+    // Session-wide cap only; per-torrent caps are set per torrent.
+    pack.set_int(libtorrent::settings_pack::connections_limit, clamp_int(static_cast<std::int64_t>(settings.peer_limit_global)));
+    pack.set_int(libtorrent::settings_pack::max_out_request_queue, clamp_int(static_cast<std::int64_t>(settings.reqq)));
+    pack.set_int(libtorrent::settings_pack::peer_dscp, clamp_int(static_cast<std::int64_t>(settings.peer_socket_diffserv)));
+
+    // --- seed ratio ---------------------------------------------------------
+    // share_ratio_limit is a percentage (200 == ratio 2.0); -1 is the
+    // libtorrent convention for "no limit".
+    if (settings.ratio_limit_enabled)
+    {
+        pack.set_int(libtorrent::settings_pack::share_ratio_limit,
+            clamp_int(static_cast<std::int64_t>(std::lround(std::max(0.0, settings.seed_ratio_limit) * 100.0))));
+    }
+    else
+    {
+        pack.set_int(libtorrent::settings_pack::share_ratio_limit, -1);
+    }
+
+    // --- disk cache -----------------------------------------------------------
+    // cache_size is in 16 KiB blocks, and only exists under the
+    // default (ABI 1) build; newer ABIs auto-size the cache and the
+    // enum is a deprecated placeholder there. 1 MiB == 64 blocks.
+#if defined(TORRENT_ABI_VERSION) && (TORRENT_ABI_VERSION == 1)
+    if (settings.cache_size_mib > 0)
+    {
+        pack.set_int(libtorrent::settings_pack::cache_size,
+            clamp_int(static_cast<std::int64_t>(settings.cache_size_mib) * 64));
+    }
+#endif
+
+    // --- sequential download ---------------------------------------------------
+    // Approximation only: auto_sequential downloads sequentially
+    // only for torrents with very high piece availability. The
+    // authoritative per-torrent flag is torrent_flags::sequential_download.
+    pack.set_bool(libtorrent::settings_pack::auto_sequential, settings.sequential_download);
+
+    // --- proxy ------------------------------------------------------------------
+    if (settings.proxy_url.has_value() && !settings.proxy_url->empty())
+    {
+        ParsedProxy parsed;
+        if (parse_proxy_url(*settings.proxy_url, parsed))
+        {
+            pack.set_str(libtorrent::settings_pack::proxy_hostname, parsed.host);
+            pack.set_str(libtorrent::settings_pack::proxy_username, parsed.username);
+            pack.set_str(libtorrent::settings_pack::proxy_password, parsed.password);
+            pack.set_int(libtorrent::settings_pack::proxy_type, parsed.type);
+            pack.set_int(libtorrent::settings_pack::proxy_port, parsed.port);
+            pack.set_bool(libtorrent::settings_pack::proxy_hostnames, parsed.hostnames_via_proxy);
+            pack.set_bool(libtorrent::settings_pack::proxy_peer_connections, true);
+            pack.set_bool(libtorrent::settings_pack::proxy_tracker_connections, true);
+        }
+        else
+        {
+            // Malformed URL: fall through to "no proxy" below rather
+            // than leaving a previous proxy in place.
+            pack.set_int(libtorrent::settings_pack::proxy_type, static_cast<int>(libtorrent::settings_pack::none));
+            pack.set_int(libtorrent::settings_pack::proxy_port, 0);
+            pack.set_str(libtorrent::settings_pack::proxy_hostname, std::string{});
+            pack.set_str(libtorrent::settings_pack::proxy_username, std::string{});
+            pack.set_str(libtorrent::settings_pack::proxy_password, std::string{});
+            pack.set_bool(libtorrent::settings_pack::proxy_hostnames, false);
+            pack.set_bool(libtorrent::settings_pack::proxy_peer_connections, false);
+            pack.set_bool(libtorrent::settings_pack::proxy_tracker_connections, false);
+        }
+    }
+    else
+    {
+        pack.set_int(libtorrent::settings_pack::proxy_type, static_cast<int>(libtorrent::settings_pack::none));
+        pack.set_int(libtorrent::settings_pack::proxy_port, 0);
+        pack.set_str(libtorrent::settings_pack::proxy_hostname, std::string{});
+        pack.set_str(libtorrent::settings_pack::proxy_username, std::string{});
+        pack.set_str(libtorrent::settings_pack::proxy_password, std::string{});
+        pack.set_bool(libtorrent::settings_pack::proxy_hostnames, false);
+        pack.set_bool(libtorrent::settings_pack::proxy_peer_connections, false);
+        pack.set_bool(libtorrent::settings_pack::proxy_tracker_connections, false);
+    }
+
+    // --- rate limits (normal or alt, per apply_alt_speed) ----------------------
+    apply_alt_speed(pack, settings);
+}
+
+libtorrent::settings_pack make_settings_pack(const Settings& settings)
+{
+    libtorrent::settings_pack pack;
+    apply_settings_to_pack(pack, settings);
+    return pack;
+}
