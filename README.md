@@ -57,6 +57,17 @@ GUI (Qt/Gtk/web) comes last; the daemon + RPC are the product.
    4/4 ctest with GCC 16 on Arch (system OpenSSL, no MinGW OpenSSL
    fetch), plus a live loopback smoke test (add / torrent-set /
    session-stats / remove).
+- **M4 - limits sweep, resume, blocklist.** A 15 s sweep pauses
+   seeding torrents past their effective seed ratio / idle time
+   (modes 0 session / 1 global / 2 per-torrent) and demotes
+   stalled queued torrents to the end of their queue. Resume
+   persists via libtorrent `*.resume` files plus a `torrents.json`
+   sidecar (own state, paused flag) in `<config>/resume`, restored
+   on startup. Blocklist loads from a file / `http://` URL into
+   `session::set_ip_filter()`; `blocklist-size`/`-update` are real.
+   Status 1 (check wait) mapped from `queued_for_checking`.
+   Still approximate: no separate scrape timer, no queue-slot
+   promotion, blocklist HTTPS / redirects not fetched.
 - M4+ — remaining RPC parity, resume files, scripts, port forwarding.
 
 ## Build

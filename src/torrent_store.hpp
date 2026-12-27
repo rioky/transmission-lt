@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -7,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <libtorrent/sha1_hash.hpp>
@@ -14,6 +16,11 @@
 
 #include "engine.hpp"
 #include "settings.hpp"
+
+namespace libtorrent
+{
+struct alert;
+} // namespace libtorrent
 
 // TorrentMeta is the registry-side view of one torrent: everything a
 // caller needs without querying libtorrent. It is a snapshot copy;
@@ -85,9 +92,9 @@ struct TorrentMeta
 // relevant queue, and queue_move_* reorder within whichever queue a
 // torrent is in. A torrent is "queued" (status 3/5) when it sits in a
 // queue past the active slot, i.e. position >= queue size while the
-// corresponding queue is enabled; otherwise it is active. Stalled
-// handling and promotion as slots free up are not modelled: order and
-// position are the core, status is derived from position alone.
+// corresponding queue is enabled; otherwise it is active. The M4
+// sweep demotes stalled queued torrents to the end of their queue;
+// promotion as slots free up is still not modelled.
 //
 // set_settings() only affects torrents added afterwards; it does not
 // re-apply session-wide settings (Engine::apply_settings() does
@@ -104,7 +111,14 @@ struct AddOutcome
 class TorrentStore
 {
 public:
-    TorrentStore(Engine& engine, Settings const& settings);
+    // resume_dir (typically <config_dir>/resume) holds libtorrent
+    // *.resume files plus this store's own torrents.json sidecar.
+    // Empty disables persistence (restore/save are no-ops).
+    TorrentStore(Engine& engine, Settings const& settings,
+                 std::filesystem::path resume_dir = {});
+    ~TorrentStore();
+    TorrentStore(TorrentStore const&) = delete;
+    TorrentStore& operator=(TorrentStore const&) = delete;
     void set_settings(Settings const& settings);
     AddOutcome add_metainfo(std::vector<char> const& metainfo, bool paused,
                             std::optional<std::filesystem::path> save_path);
@@ -163,7 +177,41 @@ public:
     bool rename_path(int id, std::string const& path, std::string const& name);
     std::int64_t files_added() const;
     std::int64_t seconds_active() const;
+    // M4: one pass over all torrents -- pauses seeding torrents whose
+    // effective seed ratio / idle time hit their limit, and demotes
+    // stalled queued torrents to the end of their queue. `now` is
+    // injectable for tests; the sweep thread calls it every 15 s.
+    void enforce_limits(
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    // Asks libtorrent for every handle's resume data, waits (bounded)
+    // for the alerts, and writes the torrents.json sidecar. No-op
+    // without a resume_dir.
+    void save_resume_all();
+    // Re-adds torrents from *.resume + torrents.json sidecar, restoring
+    // own state and paused/queue state. No-op without a resume_dir.
+    // Call after engine.start().
+    void restore_resume();
+    // Blocklist: parse a Transmission blocklist text file, apply it
+    // via session::set_ip_filter(), return the range count (0 on
+    // error). update_blocklist() loads settings.blocklist_url
+    // (file:// / plain path, or http:// GET; https not supported)
+    // and caches it as blocklist in the resume dir.
+    std::size_t load_blocklist_file(std::filesystem::path const& path);
+    bool update_blocklist(Settings const& settings);
+    std::size_t blocklist_size() const;
+    std::int64_t blocklist_updated() const;
 private:
+    void sweep_loop();
+    void on_resume_alert(libtorrent::alert const* alert);
+    void write_torrents_json(std::vector<TorrentMeta> const& snapshot);
+    std::filesystem::path resume_dir_;
+    std::thread sweep_thread_;
+    std::atomic<bool> sweep_running_{false};
+    // Last observed activity (download/upload rate > 0) per id.
+    std::map<int, std::chrono::steady_clock::time_point> last_activity_;
+    std::size_t blocklist_count_ = 0;
+    std::int64_t blocklist_updated_ = 0;
+    std::atomic<int> pending_resumes_{0};
     // Queue helpers; caller holds mutex_ unless noted.
     void enqueue_locked(int id, bool seed_queue);
     void dequeue_locked(int id);

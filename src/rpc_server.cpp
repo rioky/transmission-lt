@@ -821,7 +821,7 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
     if (normalized == "session-get")
     {
         return session_get_json(settings_, engine_.session().status(),
-                                store_.metas().size());
+                                store_.metas().size(), store_.blocklist_size());
     }
 
     if (normalized == "session-set")
@@ -831,6 +831,11 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         apply_session_set(settings_, arguments);
         store_.set_settings(settings_);
         engine_.apply_settings(settings_);
+        if (arguments.contains("blocklist-enabled") || arguments.contains("blocklist-url")
+            || arguments.contains("blocklist_enabled") || arguments.contains("blocklist_url"))
+        {
+            store_.update_blocklist(settings_);
+        }
         settings_.save_to_file(config_dir_);
         // The HTTP server was created from the old port/bind;
         // restart it so a new one takes effect.
@@ -1220,12 +1225,19 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         return nlohmann::json{{"port-is-open", test_port(settings_.peer_port)}};
     }
 
-    if (normalized == "blocklist-size" || normalized == "blocklist-update")
+    if (normalized == "blocklist-size")
     {
-        // Placeholder: no blocklist loading yet.
         return nlohmann::json{
-            {"total-size", 0},
-            {"last-updated-time", 0},
+            {"total-size", static_cast<std::int64_t>(store_.blocklist_size())},
+            {"last-updated-time", store_.blocklist_updated()},
+        };
+    }
+    if (normalized == "blocklist-update")
+    {
+        store_.update_blocklist(settings_);
+        return nlohmann::json{
+            {"total-size", static_cast<std::int64_t>(store_.blocklist_size())},
+            {"last-updated-time", store_.blocklist_updated()},
         };
     }
 

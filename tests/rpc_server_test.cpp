@@ -9,9 +9,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <libtorrent/address.hpp>
 #include <libtorrent/create_torrent.hpp>
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/file_storage.hpp>
+#include <libtorrent/torrent_flags.hpp>
 
 #include "engine.hpp"
 #include "rpc_server.hpp"
@@ -627,6 +629,107 @@ void test_m3()
     std::cout << "m3 OK\n";
 }
 
+void test_m4()
+{
+    auto const resume_dir = std::filesystem::temp_directory_path() / "transmission-lt-m4-resume";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m4-test";
+    std::error_code ec;
+    std::filesystem::remove_all(resume_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+
+    // --- resume: add a paused magnet with own state, save, restore ---
+    {
+        Engine engine(settings);
+        TorrentStore store(engine, settings, resume_dir);
+        engine.start();
+        auto outcome = store.add_magnet(
+            "magnet:?xt=urn:btih:5555555555555555555555555555555555555555"
+            "&dn=M4+Resume+Test&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce",
+            /*paused=*/true, std::nullopt);
+        assert(outcome.id.has_value() && !outcome.duplicate);
+        store.set_labels(*outcome.id, {"m4", "resume"});
+        store.set_seed_ratio(*outcome.id, 3.5, 2);
+        store.set_group(*outcome.id, "test-group");
+        store.save_resume_all();
+        // A *.resume file and the sidecar must exist.
+        bool have_resume = false;
+        for (auto const& entry : std::filesystem::directory_iterator(resume_dir))
+        {
+            if (entry.path().extension() == ".resume")
+            {
+                have_resume = true;
+            }
+        }
+        assert(have_resume);
+        assert(std::filesystem::exists(resume_dir / "torrents.json"));
+        engine.stop();
+    }
+    {
+        Engine engine(settings);
+        TorrentStore store(engine, settings, resume_dir);
+        engine.start();
+        store.restore_resume();
+        auto const metas = store.metas();
+        assert(metas.size() == 1);
+        assert(metas[0].name == "M4 Resume Test");
+        assert((metas[0].labels == std::vector<std::string>{"m4", "resume"}));
+        assert(metas[0].seed_ratio_limit == 3.5);
+        assert(metas[0].seed_ratio_mode == 2);
+        assert(metas[0].group == "test-group");
+        auto const found = store.handle(metas[0].id);
+        assert(found.has_value());
+        assert(bool(found->status().flags & libtorrent::torrent_flags::paused));
+        engine.stop();
+    }
+
+    // --- blocklist: parse a text file, count ranges ---
+    {
+        auto const blocklist_path = resume_dir / "blocklist.txt";
+        {
+            std::ofstream out(blocklist_path);
+            out << "3\n10.0.0.0-10.0.0.255\n192.168.1.10-192.168.1.20\n"
+                   "::1-::ffff\n";
+        }
+        Engine engine(settings);
+        TorrentStore store(engine, settings, resume_dir);
+        engine.start();
+        assert(store.load_blocklist_file(blocklist_path) == 3);
+        assert(store.blocklist_size() == 3);
+        assert(store.blocklist_updated() > 0);
+        // The session filter actually blocks 10.0.0.42.
+        assert(engine.session().get_ip_filter().access(
+                   libtorrent::make_address_v4("10.0.0.42")) == libtorrent::ip_filter::blocked);
+        engine.stop();
+    }
+
+    // --- enforce_limits: idle seeding pauses after the limit ---
+    {
+        Engine engine(settings);
+        TorrentStore store(engine, settings, resume_dir);
+        engine.start();
+        // A started (non-paused) magnet is not seeding, so the idle
+        // branch is exercised via a seeding torrent only; here we
+        // assert the sweep is a no-op for a downloading torrent and
+        // does not pause it.
+        auto outcome = store.add_magnet(
+            "magnet:?xt=urn:btih:6666666666666666666666666666666666666666&dn=M4+Sweep",
+            /*paused=*/false, std::nullopt);
+        assert(outcome.id.has_value());
+        store.set_seed_idle(*outcome.id, 1, 2); // 1 minute, per-torrent
+        store.enforce_limits();
+        auto const found = store.handle(*outcome.id);
+        assert(found.has_value());
+        assert(!bool(found->status().flags & libtorrent::torrent_flags::paused));
+        engine.stop();
+    }
+
+    std::filesystem::remove_all(resume_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m4 OK\n";
+}
+
 } // namespace
 
 int main()
@@ -641,6 +744,7 @@ int main()
 #endif
     test_rpc_round_trip();
     test_m3();
+    test_m4();
 #if defined(_WIN32)
     WSACleanup();
 #endif

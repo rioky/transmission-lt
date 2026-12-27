@@ -93,7 +93,7 @@ int main(int argc, char const* argv[])
     }
 
     Engine engine(settings);
-    TorrentStore store(engine, settings);
+    TorrentStore store(engine, settings, config_dir / "resume");
 
     std::unique_ptr<RpcServer> rpc;
     if (settings.rpc_enabled)
@@ -105,6 +105,11 @@ int main(int argc, char const* argv[])
     std::signal(SIGTERM, on_signal);
 
     engine.start();
+    store.restore_resume();
+    if (settings.blocklist_enabled)
+    {
+        store.update_blocklist(settings);
+    }
     if (rpc)
     {
         rpc->start();
@@ -127,6 +132,7 @@ int main(int argc, char const* argv[])
     {
         rpc->stop();
     }
+    store.save_resume_all();
     engine.stop();
     try
     {

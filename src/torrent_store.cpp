@@ -1,24 +1,40 @@
 #include "torrent_store.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <utility>
 
 #include <libtorrent/add_torrent_params.hpp>
+#include <libtorrent/address.hpp>
+#include <libtorrent/alert_types.hpp>
 #include <libtorrent/announce_entry.hpp>
 #include <libtorrent/config.hpp>
 #include <libtorrent/download_priority.hpp>
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/file_storage.hpp>
+#include <libtorrent/ip_filter.hpp>
 #include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/storage_defs.hpp>
 #include <libtorrent/torrent_flags.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
+#include <libtorrent/write_resume_data.hpp>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "settings_map.hpp"
 
@@ -174,17 +190,183 @@ lt::download_priority_t transmission_to_libtorrent_priority(int priority)
 
 } // namespace
 
-TorrentStore::TorrentStore(Engine& engine, Settings const& settings)
+TorrentStore::TorrentStore(Engine& engine, Settings const& settings,
+                           std::filesystem::path resume_dir)
     : engine_(engine)
     , settings_(settings)
     , start_time_(std::chrono::steady_clock::now())
+    , resume_dir_(std::move(resume_dir))
 {
+    // Resume files land via the Engine alert handler; the sweep
+    // thread enforces ratio/idle/stalled limits periodically.
+    if (!resume_dir_.empty())
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(resume_dir_, ec);
+        engine_.set_alert_handler([this](libtorrent::alert const* alert) {
+            on_resume_alert(alert);
+        });
+    }
+    sweep_running_.store(true);
+    sweep_thread_ = std::thread(&TorrentStore::sweep_loop, this);
+}
+
+TorrentStore::~TorrentStore()
+{
+    sweep_running_.store(false);
+    if (sweep_thread_.joinable())
+    {
+        sweep_thread_.join();
+    }
+}
+
+void TorrentStore::sweep_loop()
+{
+    while (sweep_running_.load())
+    {
+        // Short sleeps so destruction is prompt; enforce once per 15 s.
+        for (int i = 0; i < 15 && sweep_running_.load(); ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::seconds{1});
+        }
+        if (sweep_running_.load())
+        {
+            try
+            {
+                enforce_limits();
+            }
+            catch (...)
+            {
+                // A sweep must never kill the thread.
+            }
+        }
+    }
 }
 
 void TorrentStore::set_settings(Settings const& settings)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     settings_ = settings;
+}
+
+// Effective limits for one torrent, per Transmission modes:
+// 0 = session (only when the session-wide enable is on),
+// 1 = global (session value, enable ignored), 2 = per-torrent.
+// Returns -1 when unlimited.
+double effective_ratio_limit(TorrentMeta const& meta, Settings const& settings)
+{
+    switch (meta.seed_ratio_mode)
+    {
+        case 1:
+            return settings.seed_ratio_limit >= 0 ? settings.seed_ratio_limit : -1.0;
+        case 2:
+            return meta.seed_ratio_limit;
+        default: // 0 session
+            return settings.ratio_limit_enabled && settings.seed_ratio_limit >= 0
+                ? settings.seed_ratio_limit : -1.0;
+    }
+}
+
+double effective_idle_limit_minutes(TorrentMeta const& meta, Settings const& settings)
+{
+    switch (meta.seed_idle_mode)
+    {
+        case 1:
+            return settings.idle_seeding_limit;
+        case 2:
+            return meta.seed_idle_limit;
+        default: // 0 session
+            return settings.idle_seeding_limit_enabled
+                ? static_cast<double>(settings.idle_seeding_limit) : -1.0;
+    }
+}
+
+void TorrentStore::enforce_limits(std::chrono::steady_clock::time_point now)
+{
+    Settings settings;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        settings = settings_;
+    }
+    std::vector<TorrentMeta> snapshot = this->metas(); // refreshes queued flags
+    for (auto const& meta : snapshot)
+    {
+        auto const found = handle(meta.id);
+        if (!found)
+        {
+            continue;
+        }
+        lt::torrent_status status = found->status();
+        if (status.download_rate > 0 || status.upload_rate > 0)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_activity_[meta.id] = now;
+        }
+        bool const paused = bool(status.flags & lt::torrent_flags::paused);
+        if (paused)
+        {
+            continue;
+        }
+        if (status.is_seeding)
+        {
+            double const ratio_limit = effective_ratio_limit(meta, settings);
+            if (ratio_limit >= 0.0)
+            {
+                double const ratio = status.all_time_download > 0
+                    ? static_cast<double>(status.all_time_upload)
+                          / static_cast<double>(status.all_time_download)
+                    : (status.all_time_upload > 0 ? 1e9 : 0.0);
+                if (ratio >= ratio_limit)
+                {
+                    pause({meta.id});
+                    continue;
+                }
+            }
+            double const idle_minutes = effective_idle_limit_minutes(meta, settings);
+            if (idle_minutes >= 0.0)
+            {
+                std::chrono::steady_clock::time_point last;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    auto it = last_activity_.find(meta.id);
+                    last = it != last_activity_.end() ? it->second : now;
+                }
+                if (std::chrono::duration_cast<std::chrono::seconds>(now - last).count()
+                    >= static_cast<std::int64_t>(idle_minutes * 60.0))
+                {
+                    pause({meta.id});
+                }
+            }
+        }
+        else if (settings.queue_stalled_enabled && meta.queued)
+        {
+            // Queued and no activity for queue_stalled_minutes: send
+            // to the back so fresh torrents get a turn. Tracked via
+            // last_activity_ (first sweep seeds it, so a torrent is
+            // only demoted after a full stall interval).
+            std::chrono::steady_clock::time_point last;
+            bool known = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = last_activity_.find(meta.id);
+                if (it != last_activity_.end())
+                {
+                    last = it->second;
+                    known = true;
+                }
+                else
+                {
+                    last_activity_[meta.id] = now;
+                }
+            }
+            if (known
+                && std::chrono::duration_cast<std::chrono::seconds>(now - last).count()
+                       >= static_cast<std::int64_t>(settings.queue_stalled_minutes) * 60)
+            {
+                queue_move_bottom({meta.id});
+            }
+        }
+    }
 }
 
 std::optional<int> TorrentStore::existing_id_for_hash(libtorrent::sha1_hash const& hash) const
@@ -1232,4 +1414,467 @@ std::int64_t TorrentStore::seconds_active() const
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - start_time_).count();
+}
+
+// --- resume persistence (M4) -------------------------------------------------
+//
+// Two layers: libtorrent *.resume files (piece state, all_time_*,
+// flags) written from save_resume_data_alert, and a torrents.json
+// sidecar with the store's own state (labels, limits, group, ...)
+// matched to resume files by info hash.
+
+namespace
+{
+
+// Uppercase hex of a sha1_hash (to_string() returns raw bytes).
+std::string hash_hex_upper(libtorrent::sha1_hash const& hash)
+{
+    static constexpr char digits[] = "0123456789ABCDEF";
+    std::string const binary = hash.to_string();
+    std::string out;
+    out.reserve(binary.size() * 2);
+    for (unsigned char byte : binary)
+    {
+        out.push_back(digits[byte >> 4]);
+        out.push_back(digits[byte & 0x0f]);
+    }
+    return out;
+}
+
+} // namespace
+
+void TorrentStore::on_resume_alert(libtorrent::alert const* alert)
+{
+    if (resume_dir_.empty())
+    {
+        return;
+    }
+    if (auto const* rd = lt::alert_cast<lt::save_resume_data_alert>(alert))
+    {
+        if (rd->params.info_hashes.has_v1() || rd->params.info_hashes.has_v2())
+        {
+            std::vector<char> const buf = lt::write_resume_data_buf(rd->params);
+            std::ofstream out(resume_dir_ / (hash_hex_upper(rd->params.info_hashes.get_best())
+                                             + ".resume"),
+                              std::ios::binary | std::ios::trunc);
+            if (out)
+            {
+                out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+            }
+        }
+        pending_resumes_.fetch_sub(1);
+    }
+    else if (lt::alert_cast<lt::save_resume_data_failed_alert>(alert) != nullptr)
+    {
+        pending_resumes_.fetch_sub(1);
+    }
+}
+
+void TorrentStore::write_torrents_json(std::vector<TorrentMeta> const& snapshot)
+{
+    if (resume_dir_.empty())
+    {
+        return;
+    }
+    nlohmann::json arr = nlohmann::json::array();
+    for (auto const& m : snapshot)
+    {
+        if (!m.has_info_hash)
+        {
+            continue; // cannot match a resume file
+        }
+        nlohmann::json j;
+        j["hash"] = hash_hex_upper(m.info_hash);
+        j["name"] = m.name;
+        j["download_dir"] = m.download_dir.string();
+        j["paused"] = [&] {
+            auto const h = handle(m.id);
+            return h && bool(h->status().flags & lt::torrent_flags::paused);
+        }();
+        j["labels"] = m.labels;
+        j["added_date"] = m.added_date;
+        j["bandwidth_priority"] = m.bandwidth_priority;
+        j["honors_session_limits"] = m.honors_session_limits;
+        j["seed_ratio_limit"] = m.seed_ratio_limit;
+        j["seed_ratio_mode"] = m.seed_ratio_mode;
+        j["seed_idle_limit"] = m.seed_idle_limit;
+        j["seed_idle_mode"] = m.seed_idle_mode;
+        j["group"] = m.group;
+        j["sequential_download"] = m.sequential_download;
+        j["download_limit"] = m.download_limit;
+        j["download_limited"] = m.download_limited;
+        j["has_download_limit"] = m.has_download_limit;
+        j["upload_limit"] = m.upload_limit;
+        j["upload_limited"] = m.upload_limited;
+        j["has_upload_limit"] = m.has_upload_limit;
+        j["peer_limit"] = m.peer_limit;
+        j["has_peer_limit"] = m.has_peer_limit;
+        arr.push_back(std::move(j));
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(resume_dir_, ec);
+    std::ofstream out(resume_dir_ / "torrents.json", std::ios::trunc);
+    if (out)
+    {
+        out << arr.dump(2) << '\n';
+    }
+}
+
+void TorrentStore::save_resume_all()
+{
+    if (resume_dir_.empty())
+    {
+        return;
+    }
+    auto const handles = all_handles();
+    pending_resumes_.store(static_cast<int>(handles.size()));
+    for (auto const& h : handles)
+    {
+        h.save_resume_data();
+    }
+    // Bounded wait for the alerts (Engine alert thread writes files).
+    for (int i = 0; i < 100 && pending_resumes_.load() > 0; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+    write_torrents_json(metas()); // snapshot, no lock held while probing handles
+}
+
+void TorrentStore::restore_resume()
+{
+    if (resume_dir_.empty() || !engine_.running())
+    {
+        return;
+    }
+    // Own-state sidecar, matched by hash after re-adding.
+    nlohmann::json saved;
+    {
+        std::ifstream in(resume_dir_ / "torrents.json");
+        if (in)
+        {
+            try
+            {
+                in >> saved;
+            }
+            catch (...)
+            {
+                saved = nlohmann::json::array();
+            }
+        }
+    }
+    std::error_code ec;
+    for (auto const& entry : std::filesystem::directory_iterator(resume_dir_, ec))
+    {
+        if (entry.path().extension() != ".resume" || !entry.is_regular_file())
+        {
+            continue;
+        }
+        std::ifstream in(entry.path(), std::ios::binary);
+        std::vector<char> buf((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+        if (buf.empty())
+        {
+            continue;
+        }
+        lt::error_code bec;
+        lt::bdecode_node root = lt::bdecode(buf, bec);
+        if (bec || !root)
+        {
+            continue;
+        }
+        lt::add_torrent_params params = lt::read_resume_data(root, bec);
+        if (bec || !(params.info_hashes.has_v1() || params.info_hashes.has_v2()))
+        {
+            continue;
+        }
+        params.flags &= ~lt::torrent_flags::auto_managed;
+        params.flags &= ~lt::torrent_flags::duplicate_is_error;
+        lt::error_code add_ec;
+        auto const added = engine_.session().add_torrent(std::move(params), add_ec);
+        if (add_ec || !added.is_valid())
+        {
+            continue;
+        }
+        // Register meta (info_hashes were moved into add_torrent;
+        // recover the hash via status). The sidecar below supplies
+        // the name/download_dir for magnets without metadata.
+        TorrentMeta meta;
+        lt::torrent_status st = added.status();
+        meta.info_hash = st.info_hashes.get_best();
+        meta.has_info_hash = true;
+        meta.name = added.name();
+        meta.download_dir = st.save_path.empty()
+            ? std::filesystem::path() : std::filesystem::path(st.save_path);
+        int id = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            id = next_id_++;
+            meta.id = id;
+            metas_.emplace(id, std::move(meta));
+            ++files_added_;
+        }
+        // Apply own state from the sidecar.
+        if (saved.is_array())
+        {
+            for (auto const& j : saved)
+            {
+                if (!j.is_object()
+                    || j.value("hash", std::string{}) != hash_hex_upper(st.info_hashes.get_best()))
+                {
+                    continue;
+                }
+                if (meta.name.empty())
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (auto const it = metas_.find(id); it != metas_.end())
+                    {
+                        it->second.name = j.value("name", std::string{});
+                    }
+                }
+                set_labels(id, j.value("labels", std::vector<std::string>{}));
+                set_bandwidth_priority(id, j.value("bandwidth_priority", 0));
+                set_honors_session_limits(id, j.value("honors_session_limits", true));
+                set_seed_ratio(id, j.value("seed_ratio_limit", -1.0),
+                               j.value("seed_ratio_mode", 0));
+                set_seed_idle(id, j.value("seed_idle_limit", -1),
+                              j.value("seed_idle_mode", 0));
+                set_group(id, j.value("group", std::string{}));
+                set_sequential_download(id, j.value("sequential_download", false));
+                if (j.value("has_download_limit", false))
+                {
+                    set_download_limit(id, j.value("download_limit", -1),
+                                       j.value("download_limited", false));
+                }
+                if (j.value("has_upload_limit", false))
+                {
+                    set_upload_limit(id, j.value("upload_limit", -1),
+                                     j.value("upload_limited", false));
+                }
+                if (j.value("has_peer_limit", false))
+                {
+                    set_peer_limit(id, j.value("peer_limit", 0));
+                }
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (auto const it = metas_.find(id); it != metas_.end())
+                {
+                    it->second.added_date = j.value("added_date", std::int64_t{0});
+                    if (!j.value("download_dir", std::string{}).empty())
+                    {
+                        it->second.download_dir = j.value("download_dir", std::string{});
+                    }
+                }
+                break;
+            }
+        }
+        // Paused flag came from the resume params; re-apply the
+        // queue membership for active torrents.
+        if (!bool(st.flags & lt::torrent_flags::paused))
+        {
+            start({id});
+        }
+    }
+}
+
+// --- blocklist (M4) ----------------------------------------------------------
+
+std::size_t TorrentStore::load_blocklist_file(std::filesystem::path const& path)
+{
+    std::ifstream in(path);
+    if (!in)
+    {
+        return 0;
+    }
+    lt::ip_filter filter;
+    std::size_t count = 0;
+    std::string line;
+    while (std::getline(in, line))
+    {
+        // Skip the leading count line and blank lines.
+        if (line.empty() || (line.find('.') == std::string::npos && line.find('-') == std::string::npos))
+        {
+            continue;
+        }
+        std::size_t const dash = line.find('-');
+        if (dash == std::string::npos)
+        {
+            continue;
+        }
+        lt::error_code ec1, ec2;
+        auto const first_s = line.substr(0, dash);
+        auto const last_s = line.substr(dash + 1);
+        if (first_s.find(':') == std::string::npos
+            && last_s.find(':') == std::string::npos)
+        {
+            auto const first = lt::make_address_v4(first_s, ec1);
+            auto const last = lt::make_address_v4(last_s, ec2);
+            if (ec1 || ec2)
+            {
+                continue;
+            }
+            filter.add_rule(first, last, lt::ip_filter::blocked);
+            ++count;
+        }
+        else
+        {
+            auto const first = lt::make_address_v6(first_s, ec1);
+            auto const last = lt::make_address_v6(last_s, ec2);
+            if (ec1 || ec2)
+            {
+                continue;
+            }
+            filter.add_rule(first, last, lt::ip_filter::blocked);
+            ++count;
+        }
+    }
+    if (count > 0)
+    {
+        engine_.session().set_ip_filter(filter);
+        blocklist_count_ = count;
+        blocklist_updated_ = now_epoch_seconds();
+    }
+    return count;
+}
+
+std::int64_t TorrentStore::blocklist_updated() const
+{
+    return blocklist_updated_;
+}
+
+std::size_t TorrentStore::blocklist_size() const
+{
+    return blocklist_count_;
+}
+
+bool TorrentStore::update_blocklist(Settings const& settings)
+{
+    if (!settings.blocklist_enabled || settings.blocklist_url.empty())
+    {
+        return false;
+    }
+    std::string const url = settings.blocklist_url;
+    std::filesystem::path source;
+    if (url.rfind("file://", 0) == 0)
+    {
+        source = std::filesystem::path(url.substr(7));
+    }
+    else if (url.rfind("http://", 0) == 0)
+    {
+        // Minimal HTTP/1.0 GET (no TLS, no redirects handling).
+        std::string const rest = url.substr(7);
+        std::size_t const slash = rest.find('/');
+        std::string hostport = slash == std::string::npos ? rest : rest.substr(0, slash);
+        std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
+        std::string host = hostport.substr(0, hostport.find(':'));
+        std::string port_str = "80";
+        if (auto const colon = hostport.find(':'); colon != std::string::npos)
+        {
+            port_str = hostport.substr(colon + 1);
+        }
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* results = nullptr;
+        if (::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &results) != 0
+            || results == nullptr)
+        {
+            return false;
+        }
+#if defined(_WIN32)
+        WSADATA wsa{};
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        auto const close_sock = [](SOCKET s) { ::closesocket(s); };
+        constexpr SOCKET kBadSock = INVALID_SOCKET;
+#else
+        auto const close_sock = [](int s) { ::close(s); };
+        constexpr int kBadSock = -1;
+#endif
+        auto sock = kBadSock;
+        for (addrinfo* ai = results; ai != nullptr; ai = ai->ai_next)
+        {
+            sock = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (sock != kBadSock && ::connect(sock, ai->ai_addr, ai->ai_addrlen) == 0)
+            {
+                break;
+            }
+            if (sock != kBadSock)
+            {
+                close_sock(sock);
+            }
+            sock = kBadSock;
+        }
+        ::freeaddrinfo(results);
+        if (sock == kBadSock)
+        {
+            return false;
+        }
+        std::string const request = "GET " + path + " HTTP/1.0\r\nHost: " + hostport
+                                    + "\r\nConnection: close\r\n\r\n";
+        bool ok = ::send(sock, request.data(), static_cast<int>(request.size()), 0)
+                  == static_cast<int>(request.size());
+        std::string response;
+        char buf[8192];
+        while (ok)
+        {
+            int const n = ::recv(sock, buf, sizeof(buf), 0);
+            if (n > 0)
+            {
+                response.append(buf, static_cast<std::size_t>(n));
+            }
+            else
+            {
+                break;
+            }
+        }
+        close_sock(sock);
+        auto const header_end = response.find("\r\n\r\n");
+        if (!ok || header_end == std::string::npos
+            || response.compare(0, 9, "HTTP/1.1 2") != 0
+            && response.compare(0, 9, "HTTP/1.0 2") != 0)
+        {
+            return false;
+        }
+        if (resume_dir_.empty())
+        {
+            // No cache: parse the body straight from memory.
+            std::ofstream tmp(std::filesystem::temp_directory_path()
+                              / "transmission-lt-blocklist.tmp");
+            if (!tmp)
+            {
+                return false;
+            }
+            tmp << response.substr(header_end + 4);
+            tmp.close();
+            return load_blocklist_file(
+                std::filesystem::temp_directory_path() / "transmission-lt-blocklist.tmp") > 0;
+        }
+        std::ofstream cached(resume_dir_ / "blocklist", std::ios::trunc);
+        if (!cached)
+        {
+            return false;
+        }
+        cached << response.substr(header_end + 4);
+        cached.close();
+        return load_blocklist_file(resume_dir_ / "blocklist") > 0;
+    }
+    else
+    {
+        source = std::filesystem::path(url); // plain local path
+    }
+    if (!source.empty())
+    {
+        // Cache next to the resume dir when one is set.
+        if (!resume_dir_.empty())
+        {
+            std::filesystem::path cached = resume_dir_ / "blocklist";
+            std::error_code ec;
+            std::filesystem::copy_file(source, cached,
+                                        std::filesystem::copy_options::overwrite_existing, ec);
+            if (!ec)
+            {
+                return load_blocklist_file(cached) > 0;
+            }
+        }
+        return load_blocklist_file(source) > 0;
+    }
+    return false;
 }

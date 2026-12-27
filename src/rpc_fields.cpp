@@ -186,12 +186,11 @@ bool effective_transport(Settings const& settings, bool flag, std::string_view t
             || contains_transport(settings.preferred_transports, transport));
 }
 
-// Transmission status (0-6) from libtorrent state + the store's
+// Transmission status (0-7) from libtorrent state + the store's
 // queue state (meta.queued, refreshed by TorrentStore::metas()).
-// M3 simplification: paused -> 0; checking -> 2; queued (in a queue
-// past its active slot) -> 3 downloading / 5 seeding; otherwise
-// active -> 4 / 6. No check-wait (1) state: queued_for_checking
-// collapses to checking.
+// paused -> 0; queued_for_checking -> 1 (check wait); checking -> 2;
+// queued (in a queue past its active slot) -> 3 / 5; otherwise
+// active -> 4 / 6.
 int transmission_status(libtorrent::torrent_status const& status, TorrentMeta const& meta)
 {
     bool const paused = bool(status.flags & libtorrent::torrent_flags::paused);
@@ -199,6 +198,12 @@ int transmission_status(libtorrent::torrent_status const& status, TorrentMeta co
     {
         return 0;
     }
+#if defined(TORRENT_ABI_VERSION) && (TORRENT_ABI_VERSION == 1)
+    if (status.state == libtorrent::torrent_status::queued_for_checking)
+    {
+        return 1;
+    }
+#endif
     switch (status.state)
     {
         case libtorrent::torrent_status::checking_files:
@@ -213,13 +218,6 @@ int transmission_status(libtorrent::torrent_status const& status, TorrentMeta co
         default:
             break;
     }
-#if defined(TORRENT_ABI_VERSION) && (TORRENT_ABI_VERSION == 1)
-    // queued_for_checking (value 0, deprecated enumerator).
-    if (static_cast<int>(status.state) == 0)
-    {
-        return 2;
-    }
-#endif
     return (status.is_seeding || status.is_finished) ? (meta.queued ? 5 : 6)
                                                      : (meta.queued ? 3 : 4);
 }
@@ -995,7 +993,8 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
 
 nlohmann::json session_get_json(Settings const& settings,
                                 libtorrent::session_status const& status,
-                                std::size_t torrent_count)
+                                std::size_t torrent_count,
+                                std::size_t blocklist_size)
 {
     // No `fields` parameter in this signature: always all fields.
     std::vector<std::string> const fields;
@@ -1067,7 +1066,7 @@ nlohmann::json session_get_json(Settings const& settings,
     entries.push_back({"pex-enabled", settings.pex_enabled, {}});
     entries.push_back({"port-forwarding-enabled", settings.port_forwarding_enabled, {}});
     entries.push_back({"blocklist-enabled", settings.blocklist_enabled, {}});
-    entries.push_back({"blocklist-size", std::int64_t{0}, {}});
+    entries.push_back({"blocklist-size", static_cast<std::int64_t>(blocklist_size), {}});
     entries.push_back({"blocklist-url", settings.blocklist_url, {}});
     entries.push_back({"message-level", settings.message_level, {}});
     entries.push_back({"umask", static_cast<std::int64_t>(settings.umask), {}});

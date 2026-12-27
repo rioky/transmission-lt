@@ -138,4 +138,5 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
 // units, rpc-password (hash, settings.json only).
 nlohmann::json session_get_json(Settings const& settings,
                                 libtorrent::session_status const& status,
-                                std::size_t torrent_count);
+                                std::size_t torrent_count,
+                                std::size_t blocklist_size = 0);
