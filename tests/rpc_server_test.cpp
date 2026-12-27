@@ -15,6 +15,7 @@
 #include <libtorrent/create_torrent.hpp>
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/file_storage.hpp>
+#include <libtorrent/settings_pack.hpp>
 #include <libtorrent/torrent_flags.hpp>
 
 #include <openssl/evp.h>
@@ -1296,6 +1297,89 @@ void test_m8()
     std::cout << "m8 OK\n";
 }
 
+void test_m9()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m9-cfg";
+    auto const resume_dir = std::filesystem::temp_directory_path() / "transmission-lt-m9-resume";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m9-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(resume_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    Engine engine(settings);
+    TorrentStore store(engine, settings, resume_dir);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+
+    // group-set / group-get round trip.
+    rpc_call(port, session_id, "group-set",
+             {{"name", "limited"}, {"speed-limit-down", 100},
+              {"speed-limit-down-enabled", true}, {"speed-limit-up", 50},
+              {"speed-limit-up-enabled", true}});
+    auto groups = rpc_call(port, session_id, "group-get", nlohmann::json::object());
+    assert(groups["group"].is_array() && groups["group"].size() == 1);
+    assert(groups["group"][0]["name"] == "limited");
+    assert(groups["group"][0]["speed-limit-down"] == 100);
+    assert(groups["group"][0]["speed-limit-down-enabled"] == true);
+    auto by_name = rpc_call(port, session_id, "group-get", {{"name", "missing"}});
+    assert(by_name["group"].empty());
+    server.stop();
+    engine.stop();
+
+    // Groups persist in groups.json.
+    {
+        Engine engine2(settings);
+        TorrentStore store2(engine2, settings, resume_dir);
+        assert(store2.groups({}).size() == 1);
+        assert(store2.groups({"limited"}).size() == 1);
+        assert(store2.groups({"limited"})[0].speed_limit_up == 50);
+        engine2.stop();
+    }
+
+    // Alt-speed schedule: window 00:00-23:59 covers now, so the
+    // session limit becomes the alt one; disabling the schedule
+    // restores the normal limit.
+    {
+        Settings alt_settings = quiet_settings();
+        alt_settings.download_dir = download_dir;
+        alt_settings.alt_speed_time_enabled = true;
+        alt_settings.alt_speed_time_begin = 0;
+        alt_settings.alt_speed_time_end = 1439;
+        alt_settings.alt_speed_time_day = "all";
+        alt_settings.alt_speed_down = 10;
+        alt_settings.speed_limit_down = 99;
+        alt_settings.speed_limit_down_enabled = true;
+        Engine alt_engine(alt_settings);
+        TorrentStore alt_store(alt_engine, alt_settings);
+        alt_engine.start();
+        alt_store.refresh_alt_speed();
+        assert(alt_engine.session().get_settings().get_int(
+                   libtorrent::settings_pack::download_rate_limit) == 10 * 1024);
+        alt_store.set_settings([&] {
+            Settings s = alt_settings;
+            s.alt_speed_time_enabled = false;
+            return s;
+        }());
+        assert(alt_engine.session().get_settings().get_int(
+                   libtorrent::settings_pack::download_rate_limit) == 99 * 1024);
+        alt_engine.stop();
+    }
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(resume_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m9 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -1320,6 +1404,7 @@ int main()
     test_m6();
     test_m7();
     test_m8();
+    test_m9();
 #if defined(_WIN32)
     WSACleanup();
 #endif

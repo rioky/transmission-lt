@@ -135,6 +135,18 @@ struct StatsBase
     std::int64_t session_count = 0;
 };
 
+// A bandwidth group (group-get / group-set). Limits are KiB/s;
+// -1 = unset (no limit applied for that direction).
+struct BandwidthGroup
+{
+    std::string name;
+    int speed_limit_down = -1;
+    bool speed_limit_down_enabled = false;
+    int speed_limit_up = -1;
+    bool speed_limit_up_enabled = false;
+    bool honors_session_limits = true;
+};
+
 // Result of an add: `id` is the new (or, when duplicate, the
 // existing) torrent's id; `duplicate` marks the latter. `id` is
 // nullopt only when nothing was added and nothing matched.
@@ -191,6 +203,13 @@ public:
     void set_sequential_download_from_piece(int id, int piece);
     // Moves a torrent to `position` (clamped) within its own queue.
     void queue_move_to(int id, int position);
+    // Bandwidth groups (group-get / group-set). `groups()` returns
+    // all groups, or only those named (single name, or the array).
+    // group_set() upserts and applies the limits to member torrents
+    // (those honouring session limits); persisted in groups.json.
+    std::vector<BandwidthGroup> groups(std::vector<std::string> const& names) const;
+    void group_set(BandwidthGroup const& group);
+    void refresh_alt_speed();
     void set_download_limit(int id, int kibs, bool enabled);
     void set_download_limited(int id, bool enabled);
     void set_upload_limit(int id, int kibs, bool enabled);
@@ -270,6 +289,14 @@ private:
     // Stamps meta.edit_date with the current epoch (caller may or
     // may not hold mutex_ -- this one takes it).
     void record_edit(int id);
+    void load_groups();
+    void save_groups();
+    // Applies the named group's limits to one torrent's handle,
+    // unless the torrent is in a group it does not honour.
+    void apply_group_limits(int id);
+    // True when the alt-speed schedule covers the current local
+    // time/day (see refresh_alt_speed).
+    bool alt_schedule_active(Settings const& settings, std::time_t now) const;
     // Runs a script_torrent_* script with TR_TORRENT_* env vars.
     void run_script(std::filesystem::path const& script, int id);
     std::filesystem::path resume_dir_;
@@ -301,5 +328,7 @@ private:
     std::vector<int> seed_queue_;
     std::int64_t files_added_ = 0;
     StatsBase stats_base_{};
+    std::map<std::string, BandwidthGroup> groups_;
+    bool alt_active_ = false; // last alt-speed state applied to the session
     std::chrono::steady_clock::time_point start_time_{};
 };

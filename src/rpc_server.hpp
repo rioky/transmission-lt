@@ -22,6 +22,7 @@
 // as Transmission's salted hash.
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -61,6 +62,9 @@ public:
     // The 32-hex-char session id generated at construction.
     std::string session_id() const { return session_id_; }
 
+    // Callback for session-close (main sets it to stop the loop).
+    void set_on_close(std::function<void()> callback) { on_close_ = std::move(callback); }
+
 private:
     // Creates server_ from the current settings and starts it.
     // Callers guarantee it is not already running.
@@ -86,4 +90,5 @@ private:
 
     std::unique_ptr<HttpServer> server_;
     std::string session_id_;
+    std::function<void()> on_close_;
 };

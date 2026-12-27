@@ -211,6 +211,8 @@ TorrentStore::TorrentStore(Engine& engine, Settings const& settings,
         std::filesystem::create_directories(resume_dir_, ec);
     }
     load_stats();
+    load_groups();
+    alt_active_ = settings_.alt_speed_enabled; // pack applied it already
     engine_.set_alert_handler([this](libtorrent::alert const* alert) {
         on_store_alert(alert);
     });
@@ -241,6 +243,7 @@ void TorrentStore::sweep_loop()
             try
             {
                 enforce_limits();
+                refresh_alt_speed();
             }
             catch (...)
             {
@@ -257,6 +260,7 @@ void TorrentStore::set_settings(Settings const& settings)
         settings_ = settings;
     }
     refresh_queue_activation(); // queue size/enabled may have changed
+    refresh_alt_speed(); // alt schedule / limits may have changed
 }
 
 void TorrentStore::record_edit(int id)
@@ -1201,11 +1205,14 @@ void TorrentStore::set_seed_idle(int id, int limit_minutes, int mode)
 void TorrentStore::set_group(int id, std::string const& group)
 {
     record_edit(id);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto const it = metas_.find(id); it != metas_.end())
     {
-        it->second.group = group;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto const it = metas_.find(id); it != metas_.end())
+        {
+            it->second.group = group;
+        }
     }
+    apply_group_limits(id);
 }
 
 void TorrentStore::set_sequential_download(int id, bool enabled)
@@ -1730,6 +1737,234 @@ void TorrentStore::save_stats()
     {
         out << doc.dump(2) << '\n';
     }
+}
+
+// --- bandwidth groups (M9) --------------------------------------------------
+
+std::vector<BandwidthGroup> TorrentStore::groups(std::vector<std::string> const& names) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<BandwidthGroup> out;
+    for (auto const& [name, group] : groups_)
+    {
+        if (names.empty() || std::find(names.begin(), names.end(), name) != names.end())
+        {
+            out.push_back(group);
+        }
+    }
+    return out;
+}
+
+void TorrentStore::load_groups()
+{
+    if (resume_dir_.empty())
+    {
+        return;
+    }
+    std::ifstream in(resume_dir_ / "groups.json");
+    if (!in)
+    {
+        return;
+    }
+    try
+    {
+        nlohmann::json const doc = nlohmann::json::parse(in);
+        if (!doc.is_array())
+        {
+            return;
+        }
+        for (auto const& entry : doc)
+        {
+            BandwidthGroup group;
+            group.name = entry.value("name", std::string{});
+            if (group.name.empty())
+            {
+                continue;
+            }
+            group.speed_limit_down = entry.value("speed_limit_down", -1);
+            group.speed_limit_down_enabled = entry.value("speed_limit_down_enabled", false);
+            group.speed_limit_up = entry.value("speed_limit_up", -1);
+            group.speed_limit_up_enabled = entry.value("speed_limit_up_enabled", false);
+            group.honors_session_limits = entry.value("honors_session_limits", true);
+            groups_[group.name] = group;
+        }
+    }
+    catch (...)
+    {
+        // Corrupt file: start with no groups.
+    }
+}
+
+void TorrentStore::save_groups()
+{
+    if (resume_dir_.empty())
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    nlohmann::json arr = nlohmann::json::array();
+    for (auto const& [name, group] : groups_)
+    {
+        nlohmann::json entry;
+        entry["name"] = name;
+        entry["speed_limit_down"] = group.speed_limit_down;
+        entry["speed_limit_down_enabled"] = group.speed_limit_down_enabled;
+        entry["speed_limit_up"] = group.speed_limit_up;
+        entry["speed_limit_up_enabled"] = group.speed_limit_up_enabled;
+        entry["honors_session_limits"] = group.honors_session_limits;
+        arr.push_back(std::move(entry));
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(resume_dir_, ec);
+    std::ofstream out(resume_dir_ / "groups.json", std::ios::trunc);
+    if (out)
+    {
+        out << arr.dump(2) << '\n';
+    }
+}
+
+void TorrentStore::apply_group_limits(int id)
+{
+    BandwidthGroup group;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto const it = metas_.find(id);
+        if (it == metas_.end() || it->second.group.empty()
+            || !it->second.honors_session_limits)
+        {
+            return;
+        }
+        auto const found = groups_.find(it->second.group);
+        if (found == groups_.end())
+        {
+            return;
+        }
+        group = found->second;
+    }
+    if (auto const found = handle(id))
+    {
+        found->set_download_limit(group.speed_limit_down_enabled && group.speed_limit_down >= 0
+                                      ? kibs_to_bps(group.speed_limit_down, true)
+                                      : -1);
+        found->set_upload_limit(group.speed_limit_up_enabled && group.speed_limit_up >= 0
+                                    ? kibs_to_bps(group.speed_limit_up, true)
+                                    : -1);
+    }
+}
+
+void TorrentStore::group_set(BandwidthGroup const& group)
+{
+    if (group.name.empty())
+    {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        groups_[group.name] = group;
+    }
+    save_groups();
+    for (auto const& meta : metas())
+    {
+        if (meta.group == group.name)
+        {
+            apply_group_limits(meta.id);
+        }
+    }
+}
+
+// --- alt-speed schedule (M9) ------------------------------------------------
+
+bool TorrentStore::alt_schedule_active(Settings const& settings, std::time_t now) const
+{
+    if (!settings.alt_speed_time_enabled)
+    {
+        return false;
+    }
+    std::tm broken{};
+#if defined(_WIN32)
+    localtime_s(&broken, &now);
+#else
+    localtime_r(&now, &broken);
+#endif
+    std::int64_t const minutes = static_cast<std::int64_t>(broken.tm_hour) * 60 + broken.tm_min;
+    bool const in_window = settings.alt_speed_time_begin <= settings.alt_speed_time_end
+        ? (minutes >= settings.alt_speed_time_begin && minutes < settings.alt_speed_time_end)
+        : (minutes >= settings.alt_speed_time_begin || minutes < settings.alt_speed_time_end);
+    if (!in_window)
+    {
+        return false;
+    }
+    std::string day = settings.alt_speed_time_day;
+    std::transform(day.begin(), day.end(), day.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (day == "all" || day.empty())
+    {
+        return true;
+    }
+    if (day == "weekdays")
+    {
+        return broken.tm_wday >= 1 && broken.tm_wday <= 5;
+    }
+    if (day == "weekends")
+    {
+        return broken.tm_wday == 0 || broken.tm_wday == 6;
+    }
+    // Comma-separated weekday names (full or 3-letter prefixes).
+    static constexpr char const* kDays[] = {
+        "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    };
+    std::istringstream in(day);
+    std::string token;
+    while (std::getline(in, token, ','))
+    {
+        token.erase(token.begin(), std::find_if(token.begin(), token.end(),
+                                                [](unsigned char c) { return !std::isspace(c); }));
+        token.erase(std::find_if(token.rbegin(), token.rend(),
+                                 [](unsigned char c) { return !std::isspace(c); }).base(),
+                    token.end());
+        if (token.size() < 3)
+        {
+            continue;
+        }
+        for (int wday = 0; wday < 7; ++wday)
+        {
+            std::string_view const full = kDays[wday];
+            if (broken.tm_wday == wday && token == std::string(full.substr(0, token.size())))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void TorrentStore::refresh_alt_speed()
+{
+    Settings settings;
+    bool alt_on = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        settings = settings_;
+        alt_on = settings.alt_speed_enabled;
+        if (settings.alt_speed_time_enabled)
+        {
+            alt_on = alt_schedule_active(settings, std::time(nullptr));
+        }
+    }
+    if (alt_on == alt_active_)
+    {
+        return;
+    }
+    alt_active_ = alt_on;
+    auto const limit_bps = [](std::uint32_t kibs, bool enabled) {
+        return enabled ? kibs_to_bps(kibs, true) : 0;
+    };
+    engine_.session().set_download_rate_limit(
+        alt_on ? limit_bps(settings.alt_speed_down, true)
+               : limit_bps(settings.speed_limit_down, settings.speed_limit_down_enabled));
+    engine_.session().set_upload_rate_limit(
+        alt_on ? limit_bps(settings.alt_speed_up, true)
+               : limit_bps(settings.speed_limit_up, settings.speed_limit_up_enabled));
 }
 
 // --- resume persistence (M4) -------------------------------------------------

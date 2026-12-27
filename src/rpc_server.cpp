@@ -1445,8 +1445,37 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
 
     if (normalized == "group-get")
     {
-        // No bandwidth groups in this build.
-        return nlohmann::json{{"group", nlohmann::json::array()}};
+        std::vector<std::string> names;
+        if (auto it = arguments.find("name"); it != arguments.end())
+        {
+            if (it->is_string())
+            {
+                names.push_back(it->get<std::string>());
+            }
+            else if (it->is_array())
+            {
+                for (auto const& element : *it)
+                {
+                    if (element.is_string())
+                    {
+                        names.push_back(element.get<std::string>());
+                    }
+                }
+            }
+        }
+        nlohmann::json out = nlohmann::json::array();
+        for (auto const& group : store_.groups(names))
+        {
+            out.push_back({
+                {"name", group.name},
+                {"speed_limit_down", group.speed_limit_down},
+                {"speed_limit_down_enabled", group.speed_limit_down_enabled},
+                {"speed_limit_up", group.speed_limit_up},
+                {"speed_limit_up_enabled", group.speed_limit_up_enabled},
+                {"honors_session_limits", group.honors_session_limits},
+            });
+        }
+        return nlohmann::json{{"group", std::move(out)}};
     }
 
     if (normalized == "torrent-reannounce")
@@ -1495,11 +1524,43 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         return empty_arguments();
     }
 
-    if (normalized == "group-set" || normalized == "session-close")
+    if (normalized == "group-set")
     {
-        // Groups are per-torrent state only in this build (see
-        // torrent-set `group`); session-close leaves shutdown to
-        // the main loop.
+        if (auto const name = get_string_arg(arguments, "name"); name.has_value())
+        {
+            BandwidthGroup group;
+            group.name = *name;
+            if (auto const value = get_int_arg(arguments, "speed-limit-down"); value.has_value())
+            {
+                group.speed_limit_down = *value;
+            }
+            if (auto const value = get_bool_arg_opt(arguments, "speed-limit-down-enabled"); value.has_value())
+            {
+                group.speed_limit_down_enabled = *value;
+            }
+            if (auto const value = get_int_arg(arguments, "speed-limit-up"); value.has_value())
+            {
+                group.speed_limit_up = *value;
+            }
+            if (auto const value = get_bool_arg_opt(arguments, "speed-limit-up-enabled"); value.has_value())
+            {
+                group.speed_limit_up_enabled = *value;
+            }
+            if (auto const value = get_bool_arg_opt(arguments, "honors-session-limits"); value.has_value())
+            {
+                group.honors_session_limits = *value;
+            }
+            store_.group_set(group);
+        }
+        return empty_arguments();
+    }
+
+    if (normalized == "session-close")
+    {
+        if (on_close_)
+        {
+            on_close_();
+        }
         return empty_arguments();
     }
 

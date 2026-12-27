@@ -99,6 +99,7 @@ int main(int argc, char const* argv[])
     if (settings.rpc_enabled)
     {
         rpc = std::make_unique<RpcServer>(engine, store, settings, config_dir);
+        rpc->set_on_close([&] { g_stop_requested.store(true); });
     }
 
     std::signal(SIGINT, on_signal);
