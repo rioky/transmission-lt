@@ -1260,14 +1260,24 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         }
         // session_status::total_download / total_upload accumulate
         // since session start, so they serve as current_stats.
-        // cumulative_stats = current + an own base (0 for now: no
-        // persisted base yet, so cumulative == current).
+        // cumulative_stats adds the persisted base folded in at the
+        // previous save_stats() (stats.json in the resume dir).
         nlohmann::json const current_stats = {
             {"uploaded_bytes", status.total_upload},
             {"downloaded_bytes", status.total_download},
             {"files_added", store_.files_added()},
             {"seconds_active", store_.seconds_active()},
             {"session_count", 1},
+        };
+        auto const base = store_.stats_base();
+        nlohmann::json const cumulative_stats = {
+            {"uploaded_bytes", base.uploaded_bytes
+                                + static_cast<std::int64_t>(status.total_upload)},
+            {"downloaded_bytes", base.downloaded_bytes
+                                 + static_cast<std::int64_t>(status.total_download)},
+            {"files_added", base.files_added + store_.files_added()},
+            {"seconds_active", base.seconds_active + store_.seconds_active()},
+            {"session_count", base.session_count + 1},
         };
         return nlohmann::json{
             {"active_torrent_count", active},
@@ -1276,7 +1286,7 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             {"download_speed", status.download_rate},
             {"upload_speed", status.upload_rate},
             {"current_stats", current_stats},
-            {"cumulative_stats", current_stats},
+            {"cumulative_stats", cumulative_stats},
         };
     }
 

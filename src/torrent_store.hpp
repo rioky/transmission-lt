@@ -117,6 +117,18 @@ struct TrackerTimes
     std::int64_t scrape_peer_count = -1;
 };
 
+// Lifetime base for session-stats: the totals folded in from all
+// previous sessions (loaded from stats.json in the resume dir).
+// cumulative_stats = current session totals + this base.
+struct StatsBase
+{
+    std::int64_t uploaded_bytes = 0;
+    std::int64_t downloaded_bytes = 0;
+    std::int64_t files_added = 0;
+    std::int64_t seconds_active = 0;
+    std::int64_t session_count = 0;
+};
+
 // Result of an add: `id` is the new (or, when duplicate, the
 // existing) torrent's id; `duplicate` marks the latter. `id` is
 // nullopt only when nothing was added and nothing matched.
@@ -212,12 +224,24 @@ public:
     // Blocklist: parse a Transmission blocklist text file, apply it
     // via session::set_ip_filter(), return the range count (0 on
     // error). update_blocklist() loads settings.blocklist_url
-    // (file:// / plain path, or http:// GET; https not supported)
-    // and caches it as blocklist in the resume dir.
+    // (file:// / plain path, or http:// / https:// GET with TLS
+    // peer verification) and caches it as blocklist in the resume dir.
     std::size_t load_blocklist_file(std::filesystem::path const& path);
     bool update_blocklist(Settings const& settings);
     std::size_t blocklist_size() const;
     std::int64_t blocklist_updated() const;
+    // GET an http:// or https:// URL and return the response body
+    // (nullopt on any failure: DNS, connect, TLS, non-2xx). `ca_file`,
+    // when given, is an extra PEM of trusted CA certs (used by tests
+    // with a self-signed local server).
+    std::optional<std::string> fetch_url(std::string const& url,
+                                         std::string const& ca_file = {});
+    // Persisted session-stats base (see StatsBase). save_stats()
+    // writes base + current session totals to stats.json in the
+    // resume dir; the in-memory base stays the load-time one, so
+    // repeated saves in one session do not double-count.
+    StatsBase stats_base() const;
+    void save_stats();
     // Snapshot of per-tracker announce/scrape times (see TrackerTimes).
     std::map<std::pair<int, std::string>, TrackerTimes> tracker_times() const;
     // Resumes queued torrents inside the active slots (first
@@ -229,6 +253,7 @@ private:
     void sweep_loop();
     void on_store_alert(libtorrent::alert const* alert);
     void write_torrents_json(std::vector<TorrentMeta> const& snapshot);
+    void load_stats();
     std::filesystem::path resume_dir_;
     std::thread sweep_thread_;
     std::atomic<bool> sweep_running_{false};
@@ -257,5 +282,6 @@ private:
     std::vector<int> download_queue_; // ids in order, front first
     std::vector<int> seed_queue_;
     std::int64_t files_added_ = 0;
+    StatsBase stats_base_{};
     std::chrono::steady_clock::time_point start_time_{};
 };

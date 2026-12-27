@@ -21,11 +21,15 @@
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session.hpp>
+#include <libtorrent/session_status.hpp>
 #include <libtorrent/storage_defs.hpp>
 #include <libtorrent/torrent_flags.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
 #include <libtorrent/write_resume_data.hpp>
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -204,6 +208,7 @@ TorrentStore::TorrentStore(Engine& engine, Settings const& settings,
         std::error_code ec;
         std::filesystem::create_directories(resume_dir_, ec);
     }
+    load_stats();
     engine_.set_alert_handler([this](libtorrent::alert const* alert) {
         on_store_alert(alert);
     });
@@ -1481,6 +1486,65 @@ std::int64_t TorrentStore::seconds_active() const
         std::chrono::steady_clock::now() - start_time_).count();
 }
 
+StatsBase TorrentStore::stats_base() const
+{
+    return stats_base_;
+}
+
+void TorrentStore::load_stats()
+{
+    if (resume_dir_.empty())
+    {
+        return;
+    }
+    std::ifstream in(resume_dir_ / "stats.json");
+    if (!in)
+    {
+        return;
+    }
+    try
+    {
+        nlohmann::json const doc = nlohmann::json::parse(in);
+        if (!doc.is_object())
+        {
+            return;
+        }
+        stats_base_.uploaded_bytes = doc.value("uploaded_bytes", std::int64_t{0});
+        stats_base_.downloaded_bytes = doc.value("downloaded_bytes", std::int64_t{0});
+        stats_base_.files_added = doc.value("files_added", std::int64_t{0});
+        stats_base_.seconds_active = doc.value("seconds_active", std::int64_t{0});
+        stats_base_.session_count = doc.value("session_count", std::int64_t{0});
+    }
+    catch (...)
+    {
+        // Corrupt or partial file: start from a zero base.
+    }
+}
+
+void TorrentStore::save_stats()
+{
+    if (resume_dir_.empty())
+    {
+        return;
+    }
+    auto const status = engine_.session().status();
+    nlohmann::json doc;
+    doc["uploaded_bytes"] = stats_base_.uploaded_bytes
+        + static_cast<std::int64_t>(status.total_upload);
+    doc["downloaded_bytes"] = stats_base_.downloaded_bytes
+        + static_cast<std::int64_t>(status.total_download);
+    doc["files_added"] = stats_base_.files_added + files_added();
+    doc["seconds_active"] = stats_base_.seconds_active + seconds_active();
+    doc["session_count"] = stats_base_.session_count + 1;
+    std::error_code ec;
+    std::filesystem::create_directories(resume_dir_, ec);
+    std::ofstream out(resume_dir_ / "stats.json", std::ios::trunc);
+    if (out)
+    {
+        out << doc.dump(2) << '\n';
+    }
+}
+
 // --- resume persistence (M4) -------------------------------------------------
 //
 // Two layers: libtorrent *.resume files (piece state, all_time_*,
@@ -1676,6 +1740,7 @@ void TorrentStore::save_resume_all()
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
     }
     write_torrents_json(metas()); // snapshot, no lock held while probing handles
+    save_stats();
 }
 
 void TorrentStore::restore_resume()
@@ -1883,6 +1948,169 @@ std::size_t TorrentStore::blocklist_size() const
     return blocklist_count_;
 }
 
+std::optional<std::string> TorrentStore::fetch_url(std::string const& url,
+                                                   std::string const& ca_file)
+{
+    bool const tls = url.rfind("https://", 0) == 0;
+    std::string const scheme = tls ? "https://" : "http://";
+    if (url.rfind(scheme, 0) != 0)
+    {
+        return std::nullopt;
+    }
+    std::string const rest = url.substr(scheme.size());
+    std::size_t const slash = rest.find('/');
+    std::string const hostport = slash == std::string::npos ? rest : rest.substr(0, slash);
+    std::string const path = slash == std::string::npos ? "/" : rest.substr(slash);
+    std::string const host = hostport.substr(0, hostport.find(':'));
+    std::string port_str = tls ? "443" : "80";
+    if (auto const colon = hostport.find(':'); colon != std::string::npos)
+    {
+        port_str = hostport.substr(colon + 1);
+    }
+    if (host.empty() || hostport.empty())
+    {
+        return std::nullopt;
+    }
+
+#if defined(_WIN32)
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    using sock_t = SOCKET;
+    constexpr sock_t kBadSock = INVALID_SOCKET;
+    auto const close_sock = [](sock_t s) { ::closesocket(s); };
+#else
+    using sock_t = int;
+    constexpr sock_t kBadSock = -1;
+    auto const close_sock = [](sock_t s) { ::close(s); };
+#endif
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* results = nullptr;
+    if (::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &results) != 0
+        || results == nullptr)
+    {
+        return std::nullopt;
+    }
+    sock_t sock = kBadSock;
+    for (addrinfo* ai = results; ai != nullptr; ai = ai->ai_next)
+    {
+        sock = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (sock != kBadSock && ::connect(sock, ai->ai_addr, ai->ai_addrlen) == 0)
+        {
+            break;
+        }
+        if (sock != kBadSock)
+        {
+            close_sock(sock);
+        }
+        sock = kBadSock;
+    }
+    ::freeaddrinfo(results);
+    if (sock == kBadSock)
+    {
+        return std::nullopt;
+    }
+    timeval timeout{};
+    timeout.tv_sec = 10;
+    ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                 reinterpret_cast<char const*>(&timeout), sizeof(timeout));
+
+    SSL* ssl = nullptr;
+    SSL_CTX* ctx = nullptr;
+    if (tls)
+    {
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (ctx == nullptr)
+        {
+            close_sock(sock);
+            return std::nullopt;
+        }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+        SSL_CTX_set_default_verify_paths(ctx);
+        if (!ca_file.empty())
+        {
+            SSL_CTX_load_verify_locations(ctx, ca_file.c_str(), nullptr);
+        }
+        ssl = SSL_new(ctx);
+        if (ssl == nullptr)
+        {
+            SSL_CTX_free(ctx);
+            close_sock(sock);
+            return std::nullopt;
+        }
+        SSL_set_fd(ssl, static_cast<int>(sock));
+        SSL_set_tlsext_host_name(ssl, host.c_str());
+        SSL_set1_host(ssl, host.c_str());
+        if (SSL_connect(ssl) != 1)
+        {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            close_sock(sock);
+            return std::nullopt;
+        }
+    }
+
+    auto const write_all = [&](std::string const& data) -> bool {
+        std::size_t sent_total = 0;
+        while (sent_total < data.size())
+        {
+            int const n = ssl != nullptr
+                ? SSL_write(ssl, data.data() + sent_total,
+                            static_cast<int>(data.size() - sent_total))
+                : ::send(sock, data.data() + sent_total,
+                         static_cast<int>(data.size() - sent_total), 0);
+            if (n <= 0)
+            {
+                return false;
+            }
+            sent_total += static_cast<std::size_t>(n);
+        }
+        return true;
+    };
+    auto const read_some = [&](char* buf, std::size_t cap) -> int {
+        return ssl != nullptr ? SSL_read(ssl, buf, static_cast<int>(cap))
+                               : ::recv(sock, buf, cap, 0);
+    };
+
+    std::string const request = "GET " + path + " HTTP/1.0\r\nHost: " + hostport
+                                + "\r\nConnection: close\r\n\r\n";
+    std::string response;
+    if (write_all(request))
+    {
+        char buf[8192];
+        while (true)
+        {
+            int const n = read_some(buf, sizeof(buf));
+            if (n > 0)
+            {
+                response.append(buf, static_cast<std::size_t>(n));
+            }
+            else
+            {
+                break;
+            }
+        }
+    }
+    if (ssl != nullptr)
+    {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+    }
+    close_sock(sock);
+
+    auto const header_end = response.find("\r\n\r\n");
+    if (header_end == std::string::npos
+        || response.compare(0, 9, "HTTP/1.1 2") != 0
+        && response.compare(0, 9, "HTTP/1.0 2") != 0)
+    {
+        return std::nullopt;
+    }
+    return response.substr(header_end + 4);
+}
+
 bool TorrentStore::update_blocklist(Settings const& settings)
 {
     if (!settings.blocklist_enabled || settings.blocklist_url.empty())
@@ -1895,79 +2123,10 @@ bool TorrentStore::update_blocklist(Settings const& settings)
     {
         source = std::filesystem::path(url.substr(7));
     }
-    else if (url.rfind("http://", 0) == 0)
+    else if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)
     {
-        // Minimal HTTP/1.0 GET (no TLS, no redirects handling).
-        std::string const rest = url.substr(7);
-        std::size_t const slash = rest.find('/');
-        std::string hostport = slash == std::string::npos ? rest : rest.substr(0, slash);
-        std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
-        std::string host = hostport.substr(0, hostport.find(':'));
-        std::string port_str = "80";
-        if (auto const colon = hostport.find(':'); colon != std::string::npos)
-        {
-            port_str = hostport.substr(colon + 1);
-        }
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* results = nullptr;
-        if (::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &results) != 0
-            || results == nullptr)
-        {
-            return false;
-        }
-#if defined(_WIN32)
-        WSADATA wsa{};
-        WSAStartup(MAKEWORD(2, 2), &wsa);
-        auto const close_sock = [](SOCKET s) { ::closesocket(s); };
-        constexpr SOCKET kBadSock = INVALID_SOCKET;
-#else
-        auto const close_sock = [](int s) { ::close(s); };
-        constexpr int kBadSock = -1;
-#endif
-        auto sock = kBadSock;
-        for (addrinfo* ai = results; ai != nullptr; ai = ai->ai_next)
-        {
-            sock = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-            if (sock != kBadSock && ::connect(sock, ai->ai_addr, ai->ai_addrlen) == 0)
-            {
-                break;
-            }
-            if (sock != kBadSock)
-            {
-                close_sock(sock);
-            }
-            sock = kBadSock;
-        }
-        ::freeaddrinfo(results);
-        if (sock == kBadSock)
-        {
-            return false;
-        }
-        std::string const request = "GET " + path + " HTTP/1.0\r\nHost: " + hostport
-                                    + "\r\nConnection: close\r\n\r\n";
-        bool ok = ::send(sock, request.data(), static_cast<int>(request.size()), 0)
-                  == static_cast<int>(request.size());
-        std::string response;
-        char buf[8192];
-        while (ok)
-        {
-            int const n = ::recv(sock, buf, sizeof(buf), 0);
-            if (n > 0)
-            {
-                response.append(buf, static_cast<std::size_t>(n));
-            }
-            else
-            {
-                break;
-            }
-        }
-        close_sock(sock);
-        auto const header_end = response.find("\r\n\r\n");
-        if (!ok || header_end == std::string::npos
-            || response.compare(0, 9, "HTTP/1.1 2") != 0
-            && response.compare(0, 9, "HTTP/1.0 2") != 0)
+        auto const body = fetch_url(url);
+        if (!body.has_value())
         {
             return false;
         }
@@ -1980,7 +2139,7 @@ bool TorrentStore::update_blocklist(Settings const& settings)
             {
                 return false;
             }
-            tmp << response.substr(header_end + 4);
+            tmp << *body;
             tmp.close();
             return load_blocklist_file(
                 std::filesystem::temp_directory_path() / "transmission-lt-blocklist.tmp") > 0;
@@ -1990,7 +2149,7 @@ bool TorrentStore::update_blocklist(Settings const& settings)
         {
             return false;
         }
-        cached << response.substr(header_end + 4);
+        cached << *body;
         cached.close();
         return load_blocklist_file(resume_dir_ / "blocklist") > 0;
     }

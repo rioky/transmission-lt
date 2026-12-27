@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -14,6 +16,12 @@
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/file_storage.hpp>
 #include <libtorrent/torrent_flags.hpp>
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include "engine.hpp"
 #include "rpc_server.hpp"
@@ -794,6 +802,302 @@ void test_m5()
     std::cout << "m5 OK\n";
 }
 
+// --- M6 helpers: one-shot HTTP(S) blocklist server ------------------------
+
+void write_self_signed_cert(std::filesystem::path const& cert_pem,
+                            std::filesystem::path const& key_pem)
+{
+    EVP_PKEY* pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "RSA", 2048);
+    assert(pkey != nullptr);
+    X509* x = X509_new();
+    assert(x != nullptr);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), 1);
+    X509_gmtime_adj(X509_getm_notBefore(x), 0);
+    X509_gmtime_adj(X509_getm_notAfter(x), 365 * 24 * 3600);
+    assert(X509_set_pubkey(x, pkey) == 1);
+    X509_NAME* name = const_cast<X509_NAME*>(X509_get_subject_name(x));
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                reinterpret_cast<unsigned char const*>("127.0.0.1"), -1, -1, 0);
+    X509_set_issuer_name(x, name);
+    X509_EXTENSION* san = X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name,
+                                              "IP:127.0.0.1,DNS:localhost");
+    assert(san != nullptr);
+    assert(X509_add_ext(x, san, -1) == 1);
+    X509_EXTENSION_free(san);
+    assert(X509_sign(x, pkey, EVP_sha256()) > 0);
+    std::FILE* cf = std::fopen(cert_pem.string().c_str(), "wb");
+    assert(cf != nullptr);
+    PEM_write_X509(cf, x);
+    std::fclose(cf);
+    std::FILE* kf = std::fopen(key_pem.string().c_str(), "wb");
+    assert(kf != nullptr);
+    PEM_write_PrivateKey(kf, pkey, nullptr, nullptr, 0, nullptr, nullptr);
+    std::fclose(kf);
+    EVP_PKEY_free(pkey);
+    X509_free(x);
+}
+
+struct OneShotServer
+{
+    int port = 0;
+    std::filesystem::path cert_pem; // set only for TLS servers
+    std::unique_ptr<std::thread> thread;
+    OneShotServer() = default;
+    OneShotServer(OneShotServer const&) = delete;
+    OneShotServer& operator=(OneShotServer const&) = delete;
+    OneShotServer(OneShotServer&&) = default;
+    OneShotServer& operator=(OneShotServer&&) = default;
+    ~OneShotServer()
+    {
+        if (thread && thread->joinable())
+        {
+            thread->join();
+        }
+    }
+};
+
+OneShotServer start_blocklist_server(std::string body, bool tls,
+                                     std::filesystem::path cert_dir)
+{
+#if defined(_WIN32)
+    using sock_t = SOCKET;
+    constexpr sock_t kBadSock = INVALID_SOCKET;
+#else
+    using sock_t = int;
+    constexpr sock_t kBadSock = -1;
+#endif
+    sock_t listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener != kBadSock);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(listener, 1) == 0);
+    sockaddr_in bound{};
+    socklen_t bound_len = sizeof(bound);
+    assert(::getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+
+    OneShotServer server;
+    server.port = ntohs(bound.sin_port);
+    std::filesystem::path cert_pem, key_pem;
+    if (tls)
+    {
+        std::filesystem::create_directories(cert_dir);
+        cert_pem = cert_dir / "server-cert.pem";
+        key_pem = cert_dir / "server-key.pem";
+        write_self_signed_cert(cert_pem, key_pem);
+        server.cert_pem = cert_pem;
+    }
+    server.thread = std::make_unique<std::thread>([=, body = std::move(body)] {
+        sock_t conn = ::accept(listener, nullptr, nullptr);
+        if (conn == kBadSock)
+        {
+#if defined(_WIN32)
+            ::closesocket(listener);
+#else
+            ::close(listener);
+#endif
+            return;
+        }
+        SSL* ssl = nullptr;
+        SSL_CTX* ctx = nullptr;
+        if (tls)
+        {
+            ctx = SSL_CTX_new(TLS_server_method());
+            assert(ctx != nullptr);
+            assert(SSL_CTX_use_certificate_file(ctx, cert_pem.string().c_str(),
+                                                SSL_FILETYPE_PEM) == 1);
+            assert(SSL_CTX_use_PrivateKey_file(ctx, key_pem.string().c_str(),
+                                               SSL_FILETYPE_PEM) == 1);
+            ssl = SSL_new(ctx);
+            assert(ssl != nullptr);
+            SSL_set_fd(ssl, static_cast<int>(conn));
+            assert(SSL_accept(ssl) == 1);
+        }
+        auto const read_some = [&](char* buf, std::size_t cap) -> int {
+            return ssl != nullptr ? SSL_read(ssl, buf, static_cast<int>(cap))
+                                   : ::recv(conn, buf, cap, 0);
+        };
+        auto const write_all = [&](std::string const& data) -> bool {
+            std::size_t sent_total = 0;
+            while (sent_total < data.size())
+            {
+                int const n = ssl != nullptr
+                    ? SSL_write(ssl, data.data() + sent_total,
+                                static_cast<int>(data.size() - sent_total))
+                    : ::send(conn, data.data() + sent_total,
+                             static_cast<int>(data.size() - sent_total), 0);
+                if (n <= 0)
+                {
+                    return false;
+                }
+                sent_total += static_cast<std::size_t>(n);
+            }
+            return true;
+        };
+        // Drain the request headers, then answer once.
+        std::string request;
+        char buf[4096];
+        while (request.find("\r\n\r\n") == std::string::npos)
+        {
+            int const n = read_some(buf, sizeof(buf));
+            if (n <= 0)
+            {
+                break;
+            }
+            request.append(buf, static_cast<std::size_t>(n));
+        }
+        std::string const response = "HTTP/1.0 200 OK\r\nContent-Length: "
+                                     + std::to_string(body.size())
+                                     + "\r\nConnection: close\r\n\r\n" + body;
+        write_all(response);
+        if (ssl != nullptr)
+        {
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+        }
+#if defined(_WIN32)
+        ::closesocket(conn);
+        ::closesocket(listener);
+#else
+        ::close(conn);
+        ::close(listener);
+#endif
+    });
+    return server;
+}
+
+void test_m6()
+{
+    // --- stats base: folds across restarts via stats.json ---
+    {
+        auto const resume_dir = std::filesystem::temp_directory_path() / "transmission-lt-m6-resume";
+        auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m6-test";
+        std::error_code ec;
+        std::filesystem::remove_all(resume_dir, ec);
+        std::filesystem::remove_all(download_dir, ec);
+        Settings settings = quiet_settings();
+        settings.download_dir = download_dir;
+        {
+            Engine engine(settings);
+            TorrentStore store(engine, settings, resume_dir);
+            engine.start();
+            auto const outcome = store.add_magnet(
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                "&dn=M6+Stats",
+                /*paused=*/true, std::nullopt);
+            assert(outcome.id.has_value());
+            store.save_resume_all();
+            assert(std::filesystem::exists(resume_dir / "stats.json"));
+            engine.stop();
+        }
+        {
+            Engine engine(settings);
+            TorrentStore store(engine, settings, resume_dir);
+            auto const base = store.stats_base();
+            assert(base.files_added == 1);
+            assert(base.session_count == 1);
+            engine.start();
+            store.restore_resume();
+            store.save_resume_all();
+            engine.stop();
+        }
+        {
+            Engine engine(settings);
+            TorrentStore store(engine, settings, resume_dir);
+            auto const base = store.stats_base();
+            assert(base.session_count == 2);
+            assert(base.files_added == 2); // one add + one restore
+            engine.stop();
+        }
+        std::filesystem::remove_all(resume_dir, ec);
+        std::filesystem::remove_all(download_dir, ec);
+    }
+
+    // --- session-stats: cumulative = current + seeded base ---
+    {
+        auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m6-cfg";
+        auto const resume_dir = std::filesystem::temp_directory_path() / "transmission-lt-m6-rpc-resume";
+        auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m6-rpc-test";
+        std::error_code ec;
+        std::filesystem::remove_all(config_dir, ec);
+        std::filesystem::remove_all(resume_dir, ec);
+        std::filesystem::remove_all(download_dir, ec);
+        std::filesystem::create_directories(resume_dir);
+        {
+            std::ofstream out(resume_dir / "stats.json");
+            out << R"({"uploaded_bytes":1000,"downloaded_bytes":2000,"files_added":5,"seconds_active":42,"session_count":3})";
+        }
+        Settings settings = quiet_settings();
+        settings.download_dir = download_dir;
+        Engine engine(settings);
+        TorrentStore store(engine, settings, resume_dir); // loads the base
+        RpcServer server(engine, store, settings, config_dir);
+        engine.start();
+        server.start();
+        assert(server.running());
+        int const port = server.actual_port();
+        auto const session_id = [&] {
+            auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+            assert(resp.status == 409);
+            return resp.headers.at("x-transmission-session-id");
+        }();
+        auto const stats = rpc_call(port, session_id, "session-stats", nlohmann::json::object());
+        assert(stats["current_stats"]["session_count"] == 1);
+        assert(stats["cumulative_stats"]["session_count"] == 4);
+        assert(stats["cumulative_stats"]["uploaded_bytes"].get<std::int64_t>() >= 1000);
+        assert(stats["cumulative_stats"]["downloaded_bytes"].get<std::int64_t>() >= 2000);
+        assert(stats["cumulative_stats"]["files_added"].get<std::int64_t>() >= 5);
+        assert(stats["cumulative_stats"]["seconds_active"].get<std::int64_t>() >= 42);
+        server.stop();
+        engine.stop();
+        std::filesystem::remove_all(config_dir, ec);
+        std::filesystem::remove_all(resume_dir, ec);
+        std::filesystem::remove_all(download_dir, ec);
+    }
+
+    // --- blocklist over local http:// and https:// servers ---
+    {
+        auto const resume_dir = std::filesystem::temp_directory_path() / "transmission-lt-m6-bl-resume";
+        auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m6-bl-test";
+        std::error_code ec;
+        std::filesystem::remove_all(resume_dir, ec);
+        std::filesystem::remove_all(download_dir, ec);
+        Settings settings = quiet_settings();
+        settings.download_dir = download_dir;
+        Engine engine(settings);
+        TorrentStore store(engine, settings, resume_dir);
+        engine.start();
+        std::string const body = "1\n10.1.2.0-10.1.2.255\n";
+        {
+            OneShotServer http_server = start_blocklist_server(body, false, {});
+            Settings http_settings = settings;
+            http_settings.blocklist_enabled = true;
+            http_settings.blocklist_url = "http://127.0.0.1:" + std::to_string(http_server.port) + "/blocklist";
+            assert(store.update_blocklist(http_settings));
+            assert(store.blocklist_size() == 1);
+        }
+        {
+            OneShotServer https_server = start_blocklist_server(
+                body, true, std::filesystem::temp_directory_path() / "transmission-lt-m6-cert");
+            auto const fetched = store.fetch_url(
+                "https://127.0.0.1:" + std::to_string(https_server.port) + "/blocklist",
+                https_server.cert_pem.string());
+            assert(fetched.has_value());
+            assert(fetched->find("10.1.2.0-10.1.2.255") != std::string::npos);
+            // Without the CA the self-signed cert does not verify.
+            assert(!store.fetch_url("https://127.0.0.1:" + std::to_string(https_server.port)
+                                    + "/blocklist").has_value());
+        }
+        engine.stop();
+        std::filesystem::remove_all(resume_dir, ec);
+        std::filesystem::remove_all(download_dir, ec);
+    }
+    std::cout << "m6 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -815,6 +1119,7 @@ int main()
     test_m3();
     test_m4();
     test_m5();
+    test_m6();
 #if defined(_WIN32)
     WSACleanup();
 #endif

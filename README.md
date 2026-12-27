@@ -66,9 +66,20 @@ GUI (Qt/Gtk/web) comes last; the daemon + RPC are the product.
    on startup. Blocklist loads from a file / `http://` URL into
    `session::set_ip_filter()`; `blocklist-size`/`-update` are real.
    Status 1 (check wait) mapped from `queued_for_checking`.
-   Still approximate: no separate scrape timer, no queue-slot
-   promotion, blocklist HTTPS / redirects not fetched.
-- M4+ — remaining RPC parity, resume files, scripts, port forwarding.
+   Still approximate: no separate scrape timer (M5 estimates it).
+- **M5 - queue slots, tracker last-times.** `refresh_queue_activation()`
+   resumes torrents inside the download/seed queue limits and pauses
+   the rest after every queue mutation, so promotion is real; finished
+   torrents move to the seed queue in the sweep. `tracker_stats`
+   last_* / peer counts come from libtorrent alerts (announce_infohash
+   has no such fields in 2.0.16).
+- **M6 - blocklist HTTPS, cumulative stats.** `fetch_url()` does
+   HTTP/1.0 GET over plain sockets or OpenSSL TLS (peer verification,
+   SNI, 10 s timeout) for `blocklist-update`. `session-stats`
+   `cumulative_stats` = current session totals + a `stats.json` base
+   folded in at `save_resume_all()` (previous sessions' bytes,
+   files_added, seconds_active, session_count).
+- M6+ — remaining RPC parity, resume files, scripts, port forwarding.
 
 ## Build
 
