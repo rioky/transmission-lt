@@ -919,10 +919,11 @@ nlohmann::json torrent_get_json(
                                    : std::int64_t{0},
                        {}});
     entries.push_back({"peers_connected", have_status ? static_cast<std::int64_t>(status.num_peers) : std::int64_t{0}, {}});
+    // -1 (unlimited) is spelled 65535 by upstream.
     std::int64_t const peer_limit = meta.has_peer_limit
-        ? static_cast<std::int64_t>(meta.peer_limit < 0 ? 0 : meta.peer_limit)
+        ? static_cast<std::int64_t>(meta.peer_limit < 0 ? 65535 : meta.peer_limit)
         : (have_status
-            ? (status.connections_limit < 0 ? std::int64_t{0} : static_cast<std::int64_t>(status.connections_limit))
+            ? (status.connections_limit < 0 ? std::int64_t{65535} : static_cast<std::int64_t>(status.connections_limit))
             : std::int64_t{0});
     entries.push_back({"peer_limit", peer_limit, {}});
     entries.push_back({"max_connected_peers", peer_limit, {}});
@@ -961,6 +962,12 @@ nlohmann::json torrent_get_json(
     entries.push_back({"piece_count", info ? static_cast<std::int64_t>(info->num_pieces()) : std::int64_t{0}, {}});
     entries.push_back({"piece_size", info ? static_cast<std::int64_t>(info->piece_length()) : std::int64_t{0}, {}});
     entries.push_back({"have_valid", have_valid, {}});
+    // Downloaded but not yet hash-checked: total_done minus the
+    // bytes in verified pieces (approx: total_done counts all
+    // completed pieces, checked or not).
+    entries.push_back({"have_unchecked",
+                       have_status ? clamp_nonnegative(status.total_done - have_valid) : std::int64_t{0},
+                       {}});
     entries.push_back({"comment", info ? info->comment() : std::string{}, {}});
     entries.push_back({"creator", info ? info->creator() : std::string{}, {}});
     entries.push_back({"date_created", info ? static_cast<std::int64_t>(info->creation_date()) : std::int64_t{0}, {}});
