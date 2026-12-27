@@ -869,6 +869,7 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             by_id[meta.id] = &meta;
         }
         nlohmann::json torrents = nlohmann::json::array();
+        auto const tracker_times = store_.tracker_times();
         for (int const id : resolve_ids(arguments, metas))
         {
             auto const found = by_id.find(id);
@@ -881,7 +882,7 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             {
                 continue; // skip metas whose handle is invalid
             }
-            torrents.push_back(torrent_get_json(*handle, *found->second, fields));
+            torrents.push_back(torrent_get_json(*handle, *found->second, fields, &tracker_times));
         }
         return nlohmann::json{{"torrents", torrents}};
     }

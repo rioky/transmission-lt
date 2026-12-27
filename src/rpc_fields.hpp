@@ -103,9 +103,10 @@
 // `status` mapping: 0 stopped, 1 check wait, 2 checking,
 // 3 download wait, 4 downloading, 5 seed wait, 6 seeding (derived
 // from state + paused / auto_managed flags + is_seeding).
-nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
-                                TorrentMeta const& meta,
-                                std::vector<std::string> const& fields);
+nlohmann::json torrent_get_json(
+    libtorrent::torrent_handle const& handle, TorrentMeta const& meta,
+    std::vector<std::string> const& fields,
+    std::map<std::pair<int, std::string>, TrackerTimes> const* tracker_times = nullptr);
 
 // One session object for session-get, from Settings plus a
 // session_status snapshot (for download_speed / upload_speed) and

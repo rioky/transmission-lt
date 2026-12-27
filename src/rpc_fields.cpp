@@ -194,6 +194,16 @@ bool effective_transport(Settings const& settings, bool flag, std::string_view t
 int transmission_status(libtorrent::torrent_status const& status, TorrentMeta const& meta)
 {
     bool const paused = bool(status.flags & libtorrent::torrent_flags::paused);
+    // Queue-paused torrents carry the paused flag too; they report
+    // 3/5 (wait), not 0 -- a user-paused torrent is dequeued, so
+    // meta.queued only ever means "waiting for a queue slot".
+    if (meta.queued)
+    {
+        return (status.is_seeding || status.is_finished
+                || status.state == libtorrent::torrent_status::seeding
+                || status.state == libtorrent::torrent_status::finished)
+            ? 5 : 3;
+    }
     if (paused)
     {
         return 0;
@@ -322,9 +332,10 @@ std::int64_t epoch_from_clock_time(libtorrent::time_point32 value)
 
 } // namespace
 
-nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
-                                TorrentMeta const& meta,
-                                std::vector<std::string> const& fields)
+nlohmann::json torrent_get_json(
+    libtorrent::torrent_handle const& handle, TorrentMeta const& meta,
+    std::vector<std::string> const& fields,
+    std::map<std::pair<int, std::string>, TrackerTimes> const* tracker_times)
 {
     bool have_status = handle.is_valid();
     libtorrent::torrent_status status;
@@ -657,23 +668,40 @@ nlohmann::json torrent_get_json(libtorrent::torrent_handle const& handle,
                 std::int64_t next_announce = live != nullptr ? epoch_from_clock_time(live->next_announce) : 0;
                 put_nested(stats, "announce_state", static_cast<std::int64_t>(announce_state));
                 put_nested(stats, "scrape_state", static_cast<std::int64_t>(scrape_state));
+                // Last_* times come from the store's alert log
+                // (TrackerTimes); announce_infohash has no such fields.
+                TrackerTimes const* times = nullptr;
+                if (tracker_times != nullptr)
+                {
+                    auto const it = tracker_times->find({meta.id, entry.url});
+                    if (it != tracker_times->end())
+                    {
+                        times = &it->second;
+                    }
+                }
                 put_nested(stats, "has_announced", entry.verified || (live != nullptr && live->start_sent));
                 put_nested(stats, "has_scraped", live != nullptr && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0));
-                put_nested(stats, "announce_last_time", std::int64_t{0});
-                put_nested(stats, "announce_last_start_time", std::int64_t{0});
-                put_nested(stats, "announce_last_succeeded", succeeded);
+                put_nested(stats, "announce_last_time", times != nullptr ? times->announce_last : std::int64_t{0});
+                put_nested(stats, "announce_last_start_time", times != nullptr ? times->announce_start : std::int64_t{0});
+                put_nested(stats, "announce_last_succeeded", times != nullptr ? times->announce_succeeded : succeeded);
                 put_nested(stats, "announce_last_result", live != nullptr ? (live->message.empty() ? live->last_error.message() : live->message) : std::string{});
-                put_nested(stats, "announce_last_timed_out", false);
-                put_nested(stats, "announce_last_peer_count", std::int64_t{-1});
-                put_nested(stats, "scrape_last_time", std::int64_t{0});
-                put_nested(stats, "scrape_last_start_time", std::int64_t{0});
-                put_nested(stats, "scrape_last_succeeded", live != nullptr && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0));
+                put_nested(stats, "announce_last_timed_out", times != nullptr ? times->announce_timed_out : false);
+                put_nested(stats, "announce_last_peer_count", times != nullptr ? times->announce_peer_count : std::int64_t{-1});
+                put_nested(stats, "scrape_last_time", times != nullptr ? times->scrape_last : std::int64_t{0});
+                put_nested(stats, "scrape_last_start_time", times != nullptr ? times->scrape_start : std::int64_t{0});
+                put_nested(stats, "scrape_last_succeeded", times != nullptr ? times->scrape_succeeded
+                    : (live != nullptr && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0)));
                 put_nested(stats, "scrape_last_result", std::string{});
-                put_nested(stats, "scrape_last_timed_out", false);
-                put_nested(stats, "scrape_last_peer_count", std::int64_t{-1});
+                put_nested(stats, "scrape_last_timed_out", times != nullptr ? times->scrape_timed_out : false);
+                put_nested(stats, "scrape_last_peer_count", times != nullptr ? times->scrape_peer_count : std::int64_t{-1});
                 put_nested(stats, "next_announce_time", next_announce);
-                // No separate scrape timer in 2.0.16: reuse announce.
-                put_nested(stats, "next_scrape_time", next_announce);
+                // libtorrent 2.0.16 has no separate scrape timer:
+                // estimate from the last scrape + the default
+                // auto_scrape_interval (1800 s); fall back to the
+                // announce time when no scrape was seen yet.
+                std::int64_t const next_scrape = (times != nullptr && times->scrape_last > 0)
+                    ? times->scrape_last + 1800 : next_announce;
+                put_nested(stats, "next_scrape_time", next_scrape);
                 put_nested(stats, "download_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_downloaded) : std::int64_t{-1});
                 put_nested(stats, "downloader_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_incomplete) : std::int64_t{-1});
                 put_nested(stats, "seeder_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_complete) : std::int64_t{-1});

@@ -730,6 +730,75 @@ void test_m4()
     std::cout << "m4 OK\n";
 }
 
+int queue_position_helper(int port, std::string const& session_id, int id);
+
+void test_m5()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m5-cfg";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m5-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    settings.download_queue_enabled = true;
+    settings.download_queue_size = 1;
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+    int const first = add_magnet_paused(port, session_id,
+        "7777777777777777777777777777777777777777", "M5+First");
+    int const second = add_magnet_paused(port, session_id,
+        "8888888888888888888888888888888888888888", "M5+Second");
+    rpc_call(port, session_id, "torrent-start",
+             {{"ids", nlohmann::json::array({first, second})}});
+    // Only the front torrent is active; the second is paused by the
+    // queue (status 3 = download wait via the queued flag, or 0 if
+    // the paused flag wins -- assert the queue position and that
+    // only one handle is resumed).
+    assert(queue_position_helper(port, session_id, first) == 0);
+    assert(queue_position_helper(port, session_id, second) == 1);
+    auto first_status = get_torrent(port, session_id, first, {"status", "isStalled"});
+    auto second_status = get_torrent(port, session_id, second, {"status", "isStalled"});
+    std::cout << "m5 statuses: first=" << first_status["status"]
+              << " second=" << second_status["status"] << '\n';
+    assert(first_status["status"] == 4);
+    assert(second_status["status"] == 3); // queue wait, not stopped
+    // Promote: start-now on the second makes it the active one.
+    rpc_call(port, session_id, "torrent-start-now",
+             {{"ids", nlohmann::json::array({second})}});
+    assert(queue_position_helper(port, session_id, second) == 0);
+    assert(get_torrent(port, session_id, second, {"status"})["status"] == 4);
+    // Tracker times: a magnet with no tracker contact yet has
+    // announce_last_time 0 and next_scrape_time == next_announce_time.
+    auto tracker = get_torrent(port, session_id, first,
+                               {"tracker_stats", "trackers"});
+    assert(tracker["tracker_stats"].is_array());
+    assert(!tracker["tracker_stats"].empty());
+    assert(tracker["tracker_stats"][0]["announce_last_time"] == 0);
+    assert(tracker["tracker_stats"][0]["next_scrape_time"]
+           == tracker["tracker_stats"][0]["next_announce_time"]);
+    server.stop();
+    engine.stop();
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m5 OK\n";
+}
+
+int queue_position_helper(int port, std::string const& session_id, int id)
+{
+    return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
+}
+
 } // namespace
 
 int main()
@@ -745,6 +814,7 @@ int main()
     test_rpc_round_trip();
     test_m3();
     test_m4();
+    test_m5();
 #if defined(_WIN32)
     WSACleanup();
 #endif

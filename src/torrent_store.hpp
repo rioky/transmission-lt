@@ -94,11 +94,29 @@ struct TorrentMeta
 // queue past the active slot, i.e. position >= queue size while the
 // corresponding queue is enabled; otherwise it is active. The M4
 // sweep demotes stalled queued torrents to the end of their queue;
-// promotion as slots free up is still not modelled.
+// refresh_queue_activation() pauses/resumes handles to match the
+// slots, so promotion is real.
 //
 // set_settings() only affects torrents added afterwards; it does not
 // re-apply session-wide settings (Engine::apply_settings() does
 // that) nor retroactively change existing per-torrent limits.
+// Last announce/scrape activity per (torrent id, tracker URL),
+// recorded from libtorrent alerts (announce_infohash has no
+// last_* fields in 2.0.16). Epoch seconds, 0 = never seen.
+struct TrackerTimes
+{
+    std::int64_t announce_last = 0;
+    std::int64_t announce_start = 0;
+    std::int64_t scrape_last = 0;
+    std::int64_t scrape_start = 0;
+    bool announce_succeeded = false;
+    bool scrape_succeeded = false;
+    bool announce_timed_out = false;
+    bool scrape_timed_out = false;
+    std::int64_t announce_peer_count = -1;
+    std::int64_t scrape_peer_count = -1;
+};
+
 // Result of an add: `id` is the new (or, when duplicate, the
 // existing) torrent's id; `duplicate` marks the latter. `id` is
 // nullopt only when nothing was added and nothing matched.
@@ -200,9 +218,16 @@ public:
     bool update_blocklist(Settings const& settings);
     std::size_t blocklist_size() const;
     std::int64_t blocklist_updated() const;
+    // Snapshot of per-tracker announce/scrape times (see TrackerTimes).
+    std::map<std::pair<int, std::string>, TrackerTimes> tracker_times() const;
+    // Resumes queued torrents inside the active slots (first
+    // download-queue-size / seed-queue-size, or all when the queue
+    // is disabled) and pauses the rest. Called after every queue
+    // mutation so promotion is real, not just a reported position.
+    void refresh_queue_activation();
 private:
     void sweep_loop();
-    void on_resume_alert(libtorrent::alert const* alert);
+    void on_store_alert(libtorrent::alert const* alert);
     void write_torrents_json(std::vector<TorrentMeta> const& snapshot);
     std::filesystem::path resume_dir_;
     std::thread sweep_thread_;
@@ -212,6 +237,7 @@ private:
     std::size_t blocklist_count_ = 0;
     std::int64_t blocklist_updated_ = 0;
     std::atomic<int> pending_resumes_{0};
+    std::map<std::pair<int, std::string>, TrackerTimes> tracker_times_;
     // Queue helpers; caller holds mutex_ unless noted.
     void enqueue_locked(int id, bool seed_queue);
     void dequeue_locked(int id);
