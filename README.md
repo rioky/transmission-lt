@@ -79,7 +79,26 @@ GUI (Qt/Gtk/web) comes last; the daemon + RPC are the product.
    `cumulative_stats` = current session totals + a `stats.json` base
    folded in at `save_resume_all()` (previous sessions' bytes,
    files_added, seconds_active, session_count).
-- M6+ — remaining RPC parity, resume files, scripts, port forwarding.
+- **M7 - wire shapes.** JSON-RPC 2.0 responses (result = arguments
+   object, notifications -> HTTP 204), batch request arrays, and
+   `torrent-get` `format:"table"`. `session-get` takes a `fields`
+   filter and reports `config-dir` / `session-id` /
+   `download-dir-free-space` / `units`; `active-torrent-count` is
+   the non-paused count.
+- **M8 - add/set completeness.** `torrent-add` honours
+   `start-added-torrents`, `peer-limit`, `bandwidth-priority`,
+   `sequential-download[-from-piece]`, `files-wanted/unwanted`,
+   `priority_*`, and plain `.torrent` files; `default-trackers`
+   are appended. `torrent-set` takes `queue-position` and
+   `sequential-download-from-piece`. `script_torrent_*` run on
+   add / finish / seeding (TR_TORRENT_* env); incomplete-dir
+   torrents move to `download-dir` on completion. New
+   `torrent-get` fields: `edit_date`, `start_date`, `source`,
+   `torrent_file`, `sequential_download_from_piece`, `pieces`.
+- **M9 - groups, alt schedule, close.** Real bandwidth groups
+   (`group-get`/`group-set`, persisted in `groups.json`, limits
+   applied to members); the alt-speed schedule toggles session
+   rate limits in the sweep; `session-close` stops the daemon.
 
 ## Build
 
