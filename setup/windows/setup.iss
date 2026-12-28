@@ -1,5 +1,5 @@
 ; Inno Setup script for transmission-lt (libtorrent RPC daemon).
-; Build with:  ISCC /DAppVersion=0.1.6 setup\windows\setup.iss
+; Build with:  ISCC /DAppVersion=0.1.7 setup\windows\setup.iss
 ; (make_installer.bat does this, reading the version from
 ; packaging/arch/PKGBUILD.) Output: dist\transmission-lt-<version>-setup_64bit.exe
 ; Single self-contained exe (static libtorrent, no DLLs), so the
@@ -15,7 +15,7 @@
 #define AppName "transmission-lt"
 #define AppVerName AppName + " " + AppVersion
 #define AppPublisher "Reki"
-#define AppURL "https://git.rioky.net/Reki/transmission-lt"
+#define AppURL "https://github.com/rioky/transmission-lt"
 #define AppExeName "transmission-lt.exe"
 #define AppId "{{7C41E2A8-5B3D-4F90-9A1E-2D6C8F4B5A10}}"
 
@@ -72,7 +72,7 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
-Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstalexe}"; WorkingDir: "{app}"
+Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"; WorkingDir: "{app}"
 Name: "{group}\Read me"; Filename: "{app}\README.md"; WorkingDir: "{app}"
 Name: "{group}\Home page"; Filename: "{#AppURL}"; WorkingDir: "{app}"
 

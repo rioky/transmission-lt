@@ -3,11 +3,11 @@ Section: net
 Priority: optional
 Maintainer: Reki <reki@nekolayer.net>
 Build-Depends: debhelper-compat (= 13),
-               cmake,
+               cmake (>= 3.22),
                g++,
                libssl-dev
 Standards-Version: 4.7.0
-Homepage: https://git.rioky.net/Reki/transmission-lt
+Homepage: https://github.com/rioky/transmission-lt
 Rules-Requires-Root: no
 
 Package: transmission-lt

@@ -4,13 +4,13 @@
 # present, otherwise libtorrent falls back to its internal SHA1.
 # Bump Version (and Release) on each release; see packaging/README.md.
 Name:           transmission-lt
-Version:        0.1.6
+Version:        0.1.7
 Release:        1%{?dist}
 Summary:        Transmission-compatible RPC daemon on libtorrent-rasterbar
 
 License:        GPL-2.0-or-later
-URL:            https://git.rioky.net/Reki/transmission-lt
-Source0:        https://git.rioky.net/Reki/transmission-lt/archive/refs/tags/v%{version}.tar.gz
+URL:            https://github.com/rioky/transmission-lt
+Source0:        https://github.com/rioky/transmission-lt/archive/refs/tags/v%{version}.tar.gz
 
 BuildRequires:  cmake
 BuildRequires:  gcc-c++
@@ -24,22 +24,25 @@ Transmission's own engine. Ships a user systemd unit that shares
 ~/.config/transmission-daemon with transmission-daemon.
 
 %prep
-%autosetup -n %{name}-%{version}
+%autosetup -n %{name}
 
 %build
 %cmake -DCMAKE_BUILD_TYPE=Release
 %cmake_build
 
 %install
-%cmake_install
+# Only the daemon binary: cmake --install would also lay down the
+# FetchContent libtorrent headers/static libs, which the package
+# does not need (libtorrent is linked statically).
+install -Dm755 build/transmission-lt %{buildroot}%{_bindir}/transmission-lt
 install -Dm644 packaging/arch/transmission-lt.service \
-    %{buildroot}%{_libdir}/systemd/user/transmission-lt.service
+    %{buildroot}%{_unitdir}/user/transmission-lt.service
 
 %files
 %{_bindir}/transmission-lt
-%{_libdir}/systemd/user/transmission-lt.service
+%{_unitdir}/user/transmission-lt.service
 %doc README.md
 
 %changelog
-* Mon Dec 28 2026 Reki <reki@nekolayer.net> - 0.1.6-1
+* Mon Dec 28 2026 Reki <reki@nekolayer.net> - 0.1.7-1
 - Initial RPM packaging.

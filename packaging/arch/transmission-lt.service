@@ -5,7 +5,7 @@ Description=Transmission-compatible RPC daemon (libtorrent)
 Conflicts=transmission-daemon.service
 Wants=network-online.target
 After=network-online.target transmission-daemon.service
-Documentation=https://git.rioky.net/Reki/transmission-lt
+Documentation=https://github.com/rioky/transmission-lt
 
 [Service]
 Type=simple

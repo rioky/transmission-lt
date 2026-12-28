@@ -11,6 +11,7 @@ cd "$(dirname "$0")/.."
 
 sed -i "s/^pkgver=.*/pkgver=$VER/" packaging/arch/PKGBUILD
 sed -i "s/^Version:.*/Version:        $VER/" packaging/rpm/transmission-lt.spec
+sed -i "s/^\(.* - \)[0-9][0-9.]*-[0-9]*$/\1$VER-1/" packaging/rpm/transmission-lt.spec
 sed -i "s/\"transmission-lt [^\"]*\"/\"transmission-lt $VER\"/" src/rpc_fields.cpp
 
 # debian/changelog: rewrite the first entry's version + date.

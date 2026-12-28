@@ -22,6 +22,9 @@ makepkg -si
 
 ## Debian / Ubuntu
 
+Needs network access: CMake fetches libtorrent/Boost/nlohmann-json
+via FetchContent on first build.
+
 ```sh
 # from a checkout of the v<version> tag (or the tag tarball):
 cp -r packaging/debian .
@@ -34,6 +37,7 @@ dpkg-buildpackage -b -us -uc
 ## RPM (Fedora / RHEL)
 
 ```sh
+rpmbuild -ts packaging/rpm/transmission-lt.spec  # fetch the tag tarball into ~/rpmbuild/SOURCES
 rpmbuild -bb packaging/rpm/transmission-lt.spec
 # output: ~/rpmbuild/RPMS/<arch>/transmission-lt-<version>-1.<dist>.<arch>.rpm
 ```

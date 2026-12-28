@@ -1,6 +1,8 @@
 build/
 build-*/
 cmake-build-*/
+dist/
+transmission-lt.exe
 *.user
 *.suo
 .vs/

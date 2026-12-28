@@ -13,7 +13,7 @@ rem Override the compiler location with the ISC env var.
 setlocal EnableDelayedExpansion
 cd /d "%~dp0..\.."
 
-for /f "tokens=2 delims==" %%a in ('findstr /C:"^pkgver=" packaging\arch\PKGBUILD') do set "VERSION=%%a"
+for /f "tokens=2 delims==" %%a in ('findstr /B "pkgver=" packaging\arch\PKGBUILD') do set "VERSION=%%a"
 if not defined VERSION (
   echo Could not read pkgver from packaging\arch\PKGBUILD.
   exit /b 1

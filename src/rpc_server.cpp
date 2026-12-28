@@ -272,6 +272,51 @@ bool host_in_whitelist(std::string const& address, std::string const& whitelist)
         {
             return true;
         }
+        // IPv4 wildcard, e.g. "192.168.1.*" (upstream tr_wildmat):
+        // each dotted part is "*" or a literal octet.
+        if (family == AF_INET && entry.find('*') != std::string_view::npos
+            && entry.find('/') == std::string_view::npos)
+        {
+            std::vector<std::string_view> parts;
+            std::size_t start = 0;
+            while (start <= entry.size())
+            {
+                auto const dot = entry.find('.', start);
+                parts.push_back(entry.substr(start, dot == std::string_view::npos
+                                                  ? std::string_view::npos
+                                                  : dot - start));
+                if (dot == std::string_view::npos)
+                {
+                    break;
+                }
+                start = dot + 1;
+            }
+            if (parts.size() == 4)
+            {
+                bool match = true;
+                for (int octet = 0; octet < 4 && match; ++octet)
+                {
+                    if (parts[static_cast<std::size_t>(octet)] == "*")
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        match = std::stoi(std::string(parts[static_cast<std::size_t>(octet)]))
+                            == addr[static_cast<std::size_t>(octet)];
+                    }
+                    catch (...)
+                    {
+                        match = false;
+                    }
+                }
+                if (match)
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
         std::array<unsigned char, 16> network{};
         int network_family = 0;
         int prefix = -1;

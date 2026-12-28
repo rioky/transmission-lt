@@ -17,11 +17,18 @@ override_dh_auto_build:
 	cmake --build build --parallel
 
 override_dh_auto_install:
-	cmake --install build --prefix debian/transmission-lt/usr
+	# Only the daemon binary: cmake --install would also lay down the
+	# FetchContent libtorrent headers/static libs, which the package
+	# does not need (libtorrent is linked statically).
+	install -Dm755 build/transmission-lt \
+		debian/transmission-lt/usr/bin/transmission-lt
 	install -Dm644 packaging/arch/transmission-lt.service \
 		debian/transmission-lt/usr/lib/systemd/user/transmission-lt.service
 	install -Dm644 README.md \
 		debian/transmission-lt/usr/share/doc/transmission-lt/README.md
+
+override_dh_auto_test:
+	ctest --test-dir build --output-on-failure
 
 override_dh_auto_clean:
 	rm -rf build

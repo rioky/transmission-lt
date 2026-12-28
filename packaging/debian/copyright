@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: transmission-lt
 Upstream-Contact: Reki <reki@nekolayer.net>
-Source: https://git.rioky.net/Reki/transmission-lt
+Source: https://github.com/rioky/transmission-lt
 
 Files: *
 Copyright: 2026 Reki <reki@nekolayer.net>
@@ -17,6 +17,3 @@ License: GPL-2.0-or-later
  but WITHOUT ANY WARRANTY; without even the implied warranty of
  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  GNU General Public License for more details.
- .
- On Debian systems, the complete text of the GNU General
- Public License version 2 can be found in `/usr/share/common-licenses/GPL-2'.

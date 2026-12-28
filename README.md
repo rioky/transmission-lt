@@ -62,7 +62,7 @@ second one reads the same `resume/` and continues without re-checking.
   Setup installer (`packaging/`, `setup/windows/`): shared
   `~/.config/transmission-daemon` config dir on Linux,
   `Conflicts=transmission-daemon.service` so both daemons never run at
-  once. Releases are tagged (`v0.1.6` is current).
+  once. Releases are tagged (`v0.1.7` is current).
 - **RPC details (M16).** `rpc-host-whitelist` (exact addresses, CIDR
   ranges, `*`) and `anti-brute-force` (pause after N failed logins)
   are enforced per remote address; `torrent-add` fetches `http://` /
