@@ -610,9 +610,9 @@ std::vector<int> all_meta_ids(std::vector<TorrentMeta> const& metas)
 
 // Resolves arguments.ids to concrete torrent ids, in request order
 // (metas order when ids is absent / "all" / "recently-active").
-// "recently-active" is approximated as "all": this build keeps no
-// recently-removed list yet. Unresolvable elements are skipped and
-// duplicates are dropped.
+// "recently-active" resolves like "all" (all current torrents);
+// torrent-get additionally reports the removed list for it.
+// Unresolvable elements are skipped and duplicates are dropped.
 std::vector<int> resolve_ids(nlohmann::json const& args,
                              std::vector<TorrentMeta> const& metas)
 {
@@ -1123,6 +1123,19 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             }
             torrents.push_back(torrent_get_json(*handle, *found->second, fields, &tracker_times));
         }
+        // Only "recently-active" drains the removed list (and reports
+        // it); "all" and explicit ids leave it for the next such call.
+        bool const recently_active = [&] {
+            auto const it = arguments.find("ids");
+            return it != arguments.end() && it->is_string()
+                && (it->get<std::string>() == "recently-active"
+                    || it->get<std::string>() == "recently_active");
+        }();
+        std::vector<std::string> removed;
+        if (recently_active)
+        {
+            removed = store_.take_removed();
+        }
         if (auto it = arguments.find("format"); it != arguments.end() && it->is_string()
             && it->get<std::string>() == "table")
         {
@@ -1149,7 +1162,15 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
                 }
                 table.push_back(std::move(row));
             }
+            if (recently_active)
+            {
+                return nlohmann::json{{"torrents", std::move(table)}, {"removed", removed}};
+            }
             return nlohmann::json{{"torrents", std::move(table)}};
+        }
+        if (recently_active)
+        {
+            return nlohmann::json{{"torrents", torrents}, {"removed", removed}};
         }
         return nlohmann::json{{"torrents", torrents}};
     }

@@ -1105,10 +1105,36 @@ void TorrentStore::remove(std::vector<int> const& ids, bool delete_files)
         // Erase even when the handle was not found (stale meta), so
         // remove() always cleans up the registry entry.
         std::lock_guard<std::mutex> lock(mutex_);
+        if (auto const it = metas_.find(id); it != metas_.end() && it->second.has_info_hash)
+        {
+            // Record the hash for "recently-active", most recent first.
+            static constexpr char digits[] = "0123456789ABCDEF";
+            std::string hash_hex;
+            std::string const binary = it->second.info_hash.to_string();
+            hash_hex.reserve(binary.size() * 2);
+            for (unsigned char byte : binary)
+            {
+                hash_hex.push_back(digits[byte >> 4]);
+                hash_hex.push_back(digits[byte & 0x0f]);
+            }
+            removed_.insert(removed_.begin(), std::move(hash_hex));
+            if (removed_.size() > 32)
+            {
+                removed_.resize(32);
+            }
+        }
         metas_.erase(id);
         dequeue_locked(id);
     }
     refresh_queue_activation();
+}
+
+std::vector<std::string> TorrentStore::take_removed()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> removed;
+    removed.swap(removed_);
+    return removed;
 }
 
 void TorrentStore::verify(std::vector<int> const& ids)

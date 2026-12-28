@@ -1465,6 +1465,71 @@ void test_m16()
     std::cout << "m16 OK\n";
 }
 
+void test_m17()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m17-cfg";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m17-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    assert(port > 0);
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+
+    // Two paused magnets; removing the first must surface its hash
+    // via ids="recently-active", and only there.
+    std::string const first_hash = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    std::string const second_hash = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    int const first_id = add_magnet_paused(port, session_id, first_hash, "M17+First");
+    int const second_id = add_magnet_paused(port, session_id, second_hash, "M17+Second");
+    rpc_call(port, session_id, "torrent-remove",
+             {{"ids", nlohmann::json::array({first_id})}});
+
+    // Plain "all" returns the survivor and no "removed" key, and
+    // must not drain the list.
+    auto all = rpc_call(port, session_id, "torrent-get",
+                        {{"ids", "all"},
+                         {"fields", nlohmann::json::array({"id", "hashString"})}});
+    assert(all["torrents"].is_array() && all["torrents"].size() == 1);
+    assert(all["torrents"][0]["id"] == second_id);
+    assert(!all.contains("removed"));
+
+    auto recent = rpc_call(port, session_id, "torrent-get",
+                           {{"ids", "recently-active"},
+                            {"fields", nlohmann::json::array({"id", "hashString"})}});
+    assert(recent["torrents"].is_array() && recent["torrents"].size() == 1);
+    assert(recent["torrents"][0]["id"] == second_id);
+    assert(recent["torrents"][0]["hashString"] == second_hash);
+    assert(recent["removed"].is_array() && recent["removed"].size() == 1);
+    assert(recent["removed"][0] == first_hash);
+
+    // The first call drained the list: the survivor only, removed empty.
+    recent = rpc_call(port, session_id, "torrent-get",
+                      {{"ids", "recently-active"},
+                       {"fields", nlohmann::json::array({"id", "hashString"})}});
+    assert(recent["torrents"].is_array() && recent["torrents"].size() == 1);
+    assert(recent["torrents"][0]["id"] == second_id);
+    assert(recent["removed"].is_array() && recent["removed"].empty());
+
+    server.stop();
+    engine.stop();
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m17 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -1491,6 +1556,7 @@ int main()
     test_m8();
     test_m9();
     test_m16();
+    test_m17();
 #if defined(_WIN32)
     WSACleanup();
 #endif

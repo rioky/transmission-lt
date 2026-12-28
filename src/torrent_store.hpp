@@ -183,6 +183,10 @@ public:
     void start(std::vector<int> const& ids);
     void pause(std::vector<int> const& ids);
     void remove(std::vector<int> const& ids, bool delete_files);
+    // Hash strings (uppercase hex) of torrents removed since the last
+    // call, most recent first; drains the list. Feeds torrent-get with
+    // ids="recently-active" ("removed"); "all" does not drain it.
+    std::vector<std::string> take_removed();
     void verify(std::vector<int> const& ids);
     void set_download_dir(int id, std::filesystem::path const& path);
     void set_peer_limit(int id, int limit);
@@ -336,6 +340,8 @@ private:
     mutable std::mutex mutex_;
     int next_id_ = 1;
     mutable std::map<int, TorrentMeta> metas_;
+    // Hash strings of removed torrents, most recent first, capped at 32.
+    std::vector<std::string> removed_;
     std::vector<int> download_queue_; // ids in order, front first
     std::vector<int> seed_queue_;
     std::int64_t files_added_ = 0;
