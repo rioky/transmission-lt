@@ -4,7 +4,7 @@
 # present, otherwise libtorrent falls back to its internal SHA1.
 # Bump Version (and Release) on each release; see packaging/README.md.
 Name:           transmission-lt
-Version:        0.1.7
+Version:        0.1.8
 Release:        1%{?dist}
 Summary:        Transmission-compatible RPC daemon on libtorrent-rasterbar
 
@@ -44,5 +44,5 @@ install -Dm644 packaging/arch/transmission-lt.service \
 %doc README.md
 
 %changelog
-* Mon Dec 28 2026 Reki <reki@nekolayer.net> - 0.1.7-1
+* Mon Dec 28 2026 Reki <reki@nekolayer.net> - 0.1.8-1
 - Initial RPM packaging.
