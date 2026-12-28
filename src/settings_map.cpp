@@ -1,6 +1,7 @@
 #include "settings_map.hpp"
 
 #include <libtorrent/alert.hpp>
+#include <libtorrent/aux_/ip_helpers.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -58,7 +59,11 @@ std::uint32_t alert_mask_for_message_level(std::string const& level)
     if (level == "warn")
     {
         return static_cast<std::uint32_t>(error | performance_warning | status | tracker
-                                          | peer | connect | storage | port_mapping
+                                          // Qualified: enum_net.hpp pulls in
+                                          // winsock2.h, whose ::connect also
+                                          // shows up in ordinary lookup.
+                                          | peer | libtorrent::alert_category::connect
+                                          | storage | port_mapping
                                           | ip_block | dht | stats);
     }
     if (level == "trace")
@@ -423,6 +428,53 @@ bool alt_schedule_active(Settings const& settings, std::time_t now)
 
 } // namespace
 
+std::vector<std::pair<std::string, bool>> choose_announcing_interfaces(
+    std::vector<libtorrent::ip_interface> const& interfaces,
+    std::vector<libtorrent::ip_route> const& routes)
+{
+    std::vector<std::pair<std::string, bool>> result;
+    std::vector<libtorrent::address> seen;
+    bool chosen_v4 = false;
+    bool chosen_v6 = false;
+    for (auto const& iface : interfaces)
+    {
+        auto const& addr = iface.interface_address;
+        if (iface.state != libtorrent::if_state::up
+            && iface.state != libtorrent::if_state::unknown)
+        {
+            continue;
+        }
+        if (!(iface.flags & libtorrent::if_flags::up) || !iface.preferred
+            || addr.is_unspecified())
+        {
+            continue;
+        }
+        if (std::find(seen.begin(), seen.end(), addr) != seen.end())
+        {
+            continue;
+        }
+        seen.push_back(addr);
+
+        bool const suitable = !addr.is_loopback()
+            && !libtorrent::aux::is_link_local(addr)
+            && libtorrent::has_internet_route(iface.name, libtorrent::family(addr), routes);
+        bool const announce = suitable && (addr.is_v4() ? !chosen_v4 : !chosen_v6);
+        if (announce)
+        {
+            if (addr.is_v4())
+            {
+                chosen_v4 = true;
+            }
+            else
+            {
+                chosen_v6 = true;
+            }
+        }
+        result.emplace_back(addr.to_string(), announce);
+    }
+    return result;
+}
+
 std::string build_listen_interfaces(const Settings& settings)
 {
     // 0 (OS-chosen) while peer_port_random_on_start is still set.
@@ -430,10 +482,52 @@ std::string build_listen_interfaces(const Settings& settings)
     // the flag for the pack build, keeping the picked port in
     // peer_port, so a picked port reaches here via peer_port.
     int const port = settings.peer_port_random_on_start ? 0 : static_cast<int>(settings.peer_port);
-    // An empty bind address means "all interfaces" for that family.
-    auto const ipv4 = settings.bind_address_ipv4.empty() ? std::string("0.0.0.0") : settings.bind_address_ipv4;
-    auto const ipv6 = settings.bind_address_ipv6.empty() ? std::string("::") : settings.bind_address_ipv6;
-    return format_endpoint(ipv4, port) + "," + format_endpoint(ipv6, port);
+    // Any configured bind address wins for its family; an empty
+    // bind address means "all interfaces" (wildcard) for that
+    // family.
+    if (!settings.bind_address_ipv4.empty() || !settings.bind_address_ipv6.empty())
+    {
+        auto const ipv4 = settings.bind_address_ipv4.empty() ? std::string("0.0.0.0") : settings.bind_address_ipv4;
+        auto const ipv6 = settings.bind_address_ipv6.empty() ? std::string("::") : settings.bind_address_ipv6;
+        return format_endpoint(ipv4, port) + "," + format_endpoint(ipv6, port);
+    }
+    // Both binds empty: listen on every kept interface, but let
+    // only the first suitable one per family announce (the `l`
+    // suffix) so trackers do not get one announce per socket.
+    // Fall back to the wildcards when enumeration fails or finds
+    // nothing usable -- libtorrent then expands them itself.
+    {
+        libtorrent::io_context ios;
+        libtorrent::error_code ec;
+        auto const interfaces = libtorrent::enum_net_interfaces(ios, ec);
+        if (!ec && !interfaces.empty())
+        {
+            ec.clear();
+            auto const routes = libtorrent::enum_routes(ios, ec);
+            if (!ec && !routes.empty())
+            {
+                auto const chosen = choose_announcing_interfaces(interfaces, routes);
+                if (!chosen.empty())
+                {
+                    std::string result;
+                    for (auto const& [address, announce] : chosen)
+                    {
+                        if (!result.empty())
+                        {
+                            result += ',';
+                        }
+                        result += format_endpoint(address, port);
+                        if (!announce)
+                        {
+                            result += 'l';
+                        }
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+    return format_endpoint("0.0.0.0", port) + "," + format_endpoint("::", port);
 }
 
 bool should_allocate_all_files(const Settings& settings)

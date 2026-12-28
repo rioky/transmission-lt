@@ -31,8 +31,12 @@
 //     prefer_utp / enable_incoming_connections.
 //   * peer_port / bind_address_* -> listen_interfaces (and
 //     outgoing_interfaces when a bind address is set), built by
-//     build_listen_interfaces(). libtorrent listens on all
-//     interfaces by default; an empty bind address means wildcard.
+//     build_listen_interfaces(). A non-empty bind address pins
+//     that family; an empty bind address means wildcard for that
+//     family. When BOTH binds are empty, the interfaces are
+//     enumerated and every interface except the first suitable
+//     one per family is marked `l` (listen, no tracker announce),
+//     so only one socket per family announces.
 //
 // Units: Transmission KiB/s -> libtorrent bytes/s (*1024); a
 // disabled limit is 0 (unlimited). seed_ratio_limit -> percent
@@ -93,9 +97,12 @@
 //     must pick a port in range itself and re-apply if it wants one.
 
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "settings.hpp"
 
+#include <libtorrent/enum_net.hpp>
 #include <libtorrent/settings_pack.hpp>
 
 // Fills `pack` with the session-wide mapping of `settings`, then
@@ -113,11 +120,32 @@ void apply_alt_speed(libtorrent::settings_pack& pack, const Settings& settings);
 // Convenience wrapper: a fresh pack built from `settings`.
 libtorrent::settings_pack make_settings_pack(const Settings& settings);
 
+// Pure decision behind build_listen_interfaces()'s both-binds-empty
+// path: filters `interfaces` to state up/unknown, preferred,
+// up-flagged, non-unspecified addresses (de-duplicated by address,
+// input order preserved) and marks exactly the first suitable
+// interface per address family as announcing. Suitable means
+// non-loopback, non-link-local, and with an internet route
+// (lt::has_internet_route). Returns (address string, announce?)
+// pairs; build_listen_interfaces() formats them with the `l`
+// suffix on the non-announcing ones. No io_context needed, so
+// tests can drive it with synthetic vectors.
+std::vector<std::pair<std::string, bool>> choose_announcing_interfaces(
+    std::vector<libtorrent::ip_interface> const& interfaces,
+    std::vector<libtorrent::ip_route> const& routes);
+
 // Builds the libtorrent listen_interfaces value for `settings`:
-// "0.0.0.0:<port>,[::]:<port>" by default (empty bind address =
-// wildcard for that family), with a configured bind address used
-// for its family. <port> is 0 when peer_port_random_on_start, else
-// peer_port. This is what apply_settings_to_pack() sets.
+// with a bind address set for a family, that address is used for
+// its family and an empty bind address stays wildcard for the
+// other family (explicit user choice wins). When BOTH bind
+// addresses are empty, interfaces are enumerated via
+// lt::enum_net_interfaces() / lt::enum_routes() and every kept
+// interface is listed explicitly -- the first suitable one per
+// family as `addr:<port>`, all others as `addr:<port>l` (listen
+// only, not announced to trackers). Enumeration failure / empty
+// results fall back to "0.0.0.0:<port>,[::]:<port>".
+// <port> is 0 when peer_port_random_on_start, else peer_port.
+// This is what apply_settings_to_pack() sets.
 std::string build_listen_interfaces(const Settings& settings);
 
 // true only for preallocation == "full". The engine maps this to

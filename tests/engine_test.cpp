@@ -1,7 +1,10 @@
 #include <atomic>
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "engine.hpp"
 #include "settings.hpp"
@@ -29,9 +32,13 @@ Settings quiet_settings()
 void test_listen_interfaces()
 {
     Settings s;
+    // Both binds empty: enumeration (or the wildcard fallback)
+    // decides the addresses, so only the port is stable here;
+    // the per-family / `l` decisions are covered by the pure
+    // choose_announcing_interfaces() tests below.
     auto const interfaces = build_listen_interfaces(s);
-    assert(interfaces.find("0.0.0.0:51413") != std::string::npos);
-    assert(interfaces.find("[::]:51413") != std::string::npos);
+    assert(!interfaces.empty());
+    assert(interfaces.find(":51413") != std::string::npos);
 
     s.peer_port_random_on_start = true;
     assert(build_listen_interfaces(s).find(":0") != std::string::npos);
@@ -41,7 +48,120 @@ void test_listen_interfaces()
     s.peer_port = 12345;
     auto const bound = build_listen_interfaces(s);
     assert(bound.find("192.0.2.10:12345") != std::string::npos);
+    // The unbound family stays wildcard.
+    assert(bound.find("[::]:12345") != std::string::npos);
+
+    s.bind_address_ipv4.clear();
+    s.bind_address_ipv6 = "2001:db8::10";
+    auto const bound_v6 = build_listen_interfaces(s);
+    assert(bound_v6.find("0.0.0.0:12345") != std::string::npos);
+    assert(bound_v6.find("[2001:db8::10]:12345") != std::string::npos);
     std::cout << "listen_interfaces OK\n";
+}
+
+libtorrent::ip_interface make_test_interface(
+    char const* address_text, char const* name,
+    libtorrent::if_state state = libtorrent::if_state::up,
+    bool preferred = true,
+    libtorrent::interface_flags flags = libtorrent::if_flags::up)
+{
+    libtorrent::ip_interface iface;
+    libtorrent::error_code ec;
+    iface.interface_address = libtorrent::make_address(address_text, ec);
+    assert(!ec);
+    std::strncpy(iface.name, name, sizeof(iface.name) - 1);
+    iface.name[sizeof(iface.name) - 1] = '\0';
+    iface.state = state;
+    iface.preferred = preferred;
+    iface.flags = flags;
+    return iface;
+}
+
+libtorrent::ip_route make_test_route(char const* destination_text, char const* name)
+{
+    libtorrent::ip_route route;
+    libtorrent::error_code ec;
+    route.destination = libtorrent::make_address(destination_text, ec);
+    assert(!ec);
+    std::strncpy(route.name, name, sizeof(route.name) - 1);
+    route.name[sizeof(route.name) - 1] = '\0';
+    return route;
+}
+
+void test_choose_announcing_interfaces_route_order()
+{
+    // Default route only via the second interface: the first is
+    // `l`, the second announces. Down / non-preferred / flag-down
+    // / duplicate / unspecified entries are dropped entirely.
+    std::vector<libtorrent::ip_interface> ifs{
+        make_test_interface("192.0.2.10", "eth0"),
+        make_test_interface("192.0.2.11", "eth1"),
+        make_test_interface("192.0.2.12", "eth2", libtorrent::if_state::down),
+        make_test_interface("192.0.2.13", "eth3", libtorrent::if_state::up, false),
+        make_test_interface("192.0.2.14", "eth4", libtorrent::if_state::up, true,
+                            libtorrent::interface_flags{}),
+        make_test_interface("192.0.2.11", "eth1-dup"),
+        make_test_interface("0.0.0.0", "any"),
+    };
+    std::vector<libtorrent::ip_route> routes{
+        make_test_route("0.0.0.0", "eth1"),
+        make_test_route("0.0.0.0", "eth3"),
+    };
+    auto const chosen = choose_announcing_interfaces(ifs, routes);
+    assert(chosen.size() == 2);
+    assert(chosen[0].first == "192.0.2.10" && !chosen[0].second);
+    assert(chosen[1].first == "192.0.2.11" && chosen[1].second);
+    std::cout << "choose_announcing_interfaces route order OK\n";
+}
+
+void test_choose_announcing_interfaces_no_announcer()
+{
+    // Loopback + link-local only (default routes present, so the
+    // exclusions come from loopback / link-local, not routing):
+    // everything listens with `l`, nothing announces.
+    std::vector<libtorrent::ip_interface> ifs{
+        make_test_interface("127.0.0.1", "loopback"),
+        make_test_interface("::1", "loopback"),
+        make_test_interface("169.254.1.2", "ll-v4"),
+        make_test_interface("fe80::1", "ll-v6"),
+    };
+    std::vector<libtorrent::ip_route> routes{
+        make_test_route("0.0.0.0", "loopback"),
+        make_test_route("0.0.0.0", "ll-v4"),
+        make_test_route("::", "loopback"),
+        make_test_route("::", "ll-v6"),
+    };
+    auto const chosen = choose_announcing_interfaces(ifs, routes);
+    assert(chosen.size() == 4);
+    for (auto const& [address, announce] : chosen)
+    {
+        assert(!address.empty());
+        assert(!announce);
+    }
+    std::cout << "choose_announcing_interfaces no announcer OK\n";
+}
+
+void test_choose_announcing_interfaces_per_family()
+{
+    // One suitable IPv4 (plus a second suitable IPv4 that must
+    // yield) and one suitable IPv6: exactly one announcer per
+    // family.
+    std::vector<libtorrent::ip_interface> ifs{
+        make_test_interface("192.0.2.10", "eth0"),
+        make_test_interface("192.0.2.11", "eth1"),
+        make_test_interface("2001:db8::10", "eth6"),
+    };
+    std::vector<libtorrent::ip_route> routes{
+        make_test_route("0.0.0.0", "eth0"),
+        make_test_route("0.0.0.0", "eth1"),
+        make_test_route("::", "eth6"),
+    };
+    auto const chosen = choose_announcing_interfaces(ifs, routes);
+    assert(chosen.size() == 3);
+    assert(chosen[0].first == "192.0.2.10" && chosen[0].second);
+    assert(chosen[1].first == "192.0.2.11" && !chosen[1].second);
+    assert(chosen[2].first == "2001:db8::10" && chosen[2].second);
+    std::cout << "choose_announcing_interfaces per-family OK\n";
 }
 
 void test_preallocation()
@@ -143,6 +263,9 @@ void test_message_level_alert_mask()
 int main()
 {
     test_listen_interfaces();
+    test_choose_announcing_interfaces_route_order();
+    test_choose_announcing_interfaces_no_announcer();
+    test_choose_announcing_interfaces_per_family();
     test_preallocation();
     test_engine_lifecycle();
     test_random_port_in_range();
