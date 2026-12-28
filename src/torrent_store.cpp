@@ -2590,6 +2590,39 @@ void TorrentStore::restore_resume()
         {
             return;
         }
+        if (!params.ti)
+        {
+            // Resume data carries no metainfo: reload the .torrent
+            // (saved copy in the resume dir, or the legacy
+            // <config>/torrents/<hash>.torrent) so files / trackers
+            // are available without waiting for metadata.
+            std::error_code tec;
+            std::optional<lt::torrent_info> loaded;
+            auto try_load = [&](std::filesystem::path const& candidate) {
+                if (!std::filesystem::is_regular_file(candidate, tec))
+                {
+                    return false;
+                }
+                std::ifstream tin(candidate, std::ios::binary);
+                std::vector<char> bytes((std::istreambuf_iterator<char>(tin)),
+                                        std::istreambuf_iterator<char>());
+                if (bytes.empty())
+                {
+                    return false;
+                }
+                lt::error_code lec;
+                loaded.emplace(bytes.data(), static_cast<int>(bytes.size()), lec);
+                return !lec;
+            };
+            if (try_load(resume_dir_ / (hash_hex_upper(params.info_hashes.get_best())
+                                        + ".torrent"))
+                || try_load(resume_path.parent_path().parent_path() / "torrents"
+                            / (resume_path.stem().string() + ".torrent")))
+            {
+                params.ti = std::make_shared<lt::torrent_info>(*loaded);
+                params.info_hashes = loaded->info_hashes();
+            }
+        }
         params.flags &= ~lt::torrent_flags::auto_managed;
         params.flags &= ~lt::torrent_flags::duplicate_is_error;
         lt::error_code add_ec;

@@ -396,11 +396,18 @@ nlohmann::json torrent_get_json(
     // index in the download/seed queue, 0 when not queued.
     std::int64_t const queue_position = static_cast<std::int64_t>(meta.queue_position);
 
-    // Static torrent_info, when status() carried it.
+    // Static torrent_info. status().torrent_file is a weak_ptr that
+    // may not be populated for every handle; query it directly.
     std::shared_ptr<const libtorrent::torrent_info> info;
-    if (have_status)
+    if (have_status && handle.is_valid())
     {
-        info = status.torrent_file.lock();
+        try
+        {
+            info = handle.torrent_file();
+        }
+        catch (...)
+        {
+        }
     }
 
     std::int64_t const left_until_done = have_status
@@ -713,30 +720,26 @@ nlohmann::json torrent_get_json(
                     : (live != nullptr && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0));
                 nlohmann::json const scrape_last_timed_out = times != nullptr ? times->scrape_timed_out : false;
                 nlohmann::json const scrape_last_peer_count = times != nullptr ? times->scrape_peer_count : std::int64_t{-1};
-                put_nested(stats, "announce_last_time", announce_last_time);
-                stats["lastAnnounceTime"] = announce_last_time;
-                put_nested(stats, "announce_last_start_time", announce_last_start_time);
-                stats["lastAnnounceStartTime"] = announce_last_start_time;
-                put_nested(stats, "announce_last_succeeded", announce_last_succeeded);
-                stats["lastAnnounceSucceeded"] = announce_last_succeeded;
-                put_nested(stats, "announce_last_result", announce_last_result);
-                stats["lastAnnounceResult"] = announce_last_result;
-                put_nested(stats, "announce_last_timed_out", announce_last_timed_out);
-                stats["lastAnnounceTimedOut"] = announce_last_timed_out;
-                put_nested(stats, "announce_last_peer_count", announce_last_peer_count);
-                stats["lastAnnouncePeerCount"] = announce_last_peer_count;
-                put_nested(stats, "scrape_last_time", scrape_last_time);
-                stats["lastScrapeTime"] = scrape_last_time;
-                put_nested(stats, "scrape_last_start_time", scrape_last_start_time);
-                stats["lastScrapeStartTime"] = scrape_last_start_time;
-                put_nested(stats, "scrape_last_succeeded", scrape_last_succeeded);
-                stats["lastScrapeSucceeded"] = scrape_last_succeeded;
-                put_nested(stats, "scrape_last_result", std::string{});
-                stats["lastScrapeResult"] = std::string{};
-                put_nested(stats, "scrape_last_timed_out", scrape_last_timed_out);
-                stats["lastScrapeTimedOut"] = scrape_last_timed_out;
-                put_nested(stats, "scrape_last_peer_count", scrape_last_peer_count);
-                stats["lastScrapePeerCount"] = scrape_last_peer_count;
+                // Two spellings only: snake_case and the legacy
+                // lastAnnounce*/lastScrape* (upstream has no
+                // announceLast* camel form).
+                auto put_last = [&stats](std::string const& snake, std::string const& legacy,
+                                         nlohmann::json value) {
+                    stats[snake] = value;
+                    stats[legacy] = value;
+                };
+                put_last("announce_last_time", "lastAnnounceTime", announce_last_time);
+                put_last("announce_last_start_time", "lastAnnounceStartTime", announce_last_start_time);
+                put_last("announce_last_succeeded", "lastAnnounceSucceeded", announce_last_succeeded);
+                put_last("announce_last_result", "lastAnnounceResult", announce_last_result);
+                put_last("announce_last_timed_out", "lastAnnounceTimedOut", announce_last_timed_out);
+                put_last("announce_last_peer_count", "lastAnnouncePeerCount", announce_last_peer_count);
+                put_last("scrape_last_time", "lastScrapeTime", scrape_last_time);
+                put_last("scrape_last_start_time", "lastScrapeStartTime", scrape_last_start_time);
+                put_last("scrape_last_succeeded", "lastScrapeSucceeded", scrape_last_succeeded);
+                put_last("scrape_last_result", "lastScrapeResult", std::string{});
+                put_last("scrape_last_timed_out", "lastScrapeTimedOut", scrape_last_timed_out);
+                put_last("scrape_last_peer_count", "lastScrapePeerCount", scrape_last_peer_count);
                 put_nested(stats, "next_announce_time", next_announce);
                 // libtorrent 2.0.16 has no separate scrape timer:
                 // estimate from the last scrape + the default
