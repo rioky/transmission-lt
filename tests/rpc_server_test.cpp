@@ -1539,6 +1539,7 @@ int queue_position_helper(int port, std::string const& session_id, int id)
 
 int main()
 {
+    std::cout << std::unitbuf;
 #if defined(_WIN32)
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)

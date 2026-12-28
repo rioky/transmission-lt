@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -86,8 +87,11 @@ std::filesystem::path resolve_save_path(
 
 // Fills the fields every add shares: save_path, preallocation mode,
 // per-torrent peer/upload caps, and the paused / sequential_download
-// flags. The existing params.flags are adjusted rather than replaced
-// so flags set by parse_magnet_uri() (e.g. i2p_torrent) survive.
+// flags. Bandwidth priority has no add_torrent_params field (unlike
+// peer/upload caps), so callers apply it on the handle returned by
+// add_torrent() instead. The existing params.flags are adjusted
+// rather than replaced so flags set by parse_magnet_uri() (e.g.
+// i2p_torrent) survive.
 //
 // auto_managed is cleared: start/pause are driven explicitly by
 // TorrentStore (see the header), so libtorrent's queue must not
@@ -115,6 +119,83 @@ void apply_common_params(lt::add_torrent_params& params, Settings const& setting
     if (settings.sequential_download)
     {
         params.flags |= lt::torrent_flags::sequential_download;
+    }
+}
+
+// Transmission's -1/0/1 bandwidth_priority on libtorrent's 0..255
+// scale (neutral is the midpoint, not libtorrent's 0 default).
+int bandwidth_priority_value(int priority)
+{
+    if (priority < 0)
+    {
+        return 0; // low: lowest
+    }
+    if (priority > 0)
+    {
+        return 255; // high: highest
+    }
+    return 128; // normal: neutral
+}
+
+void apply_bandwidth_priority(lt::torrent_handle const& handle, int priority)
+{
+#if defined(TORRENT_ABI_VERSION) && (TORRENT_ABI_VERSION == 1)
+    // ABI 1 names the 0..255 setter set_priority() (the deprecated
+    // bandwidth-priority setter); there is no set_bandwidth_priority().
+    try
+    {
+        handle.set_priority(bandwidth_priority_value(priority));
+    }
+    catch (...)
+    {
+    }
+#endif
+}
+
+// Piece deadlines from `from_piece` onward, 1000 ms apart so the
+// starting piece is prioritized first. Sequential off, or -1 (unset),
+// clears all deadlines. With no torrent_file() (magnet metadata not
+// yet in) the piece count is unknown, so the deadlines are left as
+// they are instead of guessing a bound.
+void apply_sequential_download_deadlines(lt::torrent_handle const& handle,
+                                         bool sequential, int from_piece)
+{
+    try
+    {
+        if (!sequential || from_piece < 0)
+        {
+            handle.clear_piece_deadlines();
+            return;
+        }
+        auto const info = handle.torrent_file();
+        if (!info)
+        {
+            return; // unknown piece count: skip
+        }
+        int const num_pieces = info->num_pieces();
+        if (num_pieces <= 0)
+        {
+            return;
+        }
+        if (from_piece >= num_pieces)
+        {
+            handle.clear_piece_deadlines();
+            return;
+        }
+        handle.clear_piece_deadlines(); // drop any stale deadlines first
+        for (int piece = from_piece; piece < num_pieces; ++piece)
+        {
+            std::int64_t const deadline =
+                static_cast<std::int64_t>(piece - from_piece) * 1000;
+            handle.set_piece_deadline(
+                lt::piece_index_t(static_cast<std::int32_t>(piece)),
+                static_cast<int>(std::min<std::int64_t>(
+                    deadline, std::numeric_limits<int>::max())),
+                {});
+        }
+    }
+    catch (...)
+    {
     }
 }
 
@@ -423,10 +504,18 @@ void TorrentStore::set_sequential_download_from_piece(int id, int piece)
     {
         piece = -1;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto const it = metas_.find(id); it != metas_.end())
+    bool sequential = false;
     {
-        it->second.sequential_download_from_piece = piece;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto const it = metas_.find(id); it != metas_.end())
+        {
+            sequential = it->second.sequential_download;
+            it->second.sequential_download_from_piece = piece;
+        }
+    }
+    if (auto const found = handle(id))
+    {
+        apply_sequential_download_deadlines(*found, sequential, piece);
     }
 }
 
@@ -681,7 +770,6 @@ AddOutcome TorrentStore::add_metainfo(std::vector<char> const& metainfo, bool pa
     {
         return AddOutcome{};
     }
-
     TorrentMeta meta;
     meta.id = id;
     meta.info_hash = info_hash;
@@ -741,6 +829,13 @@ AddOutcome TorrentStore::add_metainfo(std::vector<char> const& metainfo, bool pa
             enqueue_locked(id, seed_queue);
         }
     }
+    // Fresh add only (a duplicate race returned above, so an existing
+    // torrent's priority/deadlines are not clobbered): no
+    // add_torrent_params field carries these, so apply the defaults
+    // on the returned handle. Per-torrent options passed by the
+    // caller afterwards go through the setters and overwrite these.
+    apply_bandwidth_priority(added, 0); // default: normal -> 128
+    apply_sequential_download_deadlines(added, settings.sequential_download, -1);
     return AddOutcome{id, false};
 }
 
@@ -800,7 +895,6 @@ AddOutcome TorrentStore::add_magnet(std::string const& magnet_uri, bool paused,
     {
         return AddOutcome{};
     }
-
     TorrentMeta meta;
     meta.id = id;
     meta.info_hash = info_hash;
@@ -829,6 +923,14 @@ AddOutcome TorrentStore::add_magnet(std::string const& magnet_uri, bool paused,
             enqueue_locked(id, seed_queue);
         }
     }
+    // As in add_metainfo(): fresh add only, apply the defaults on
+    // the returned handle. A magnet has no torrent_file() yet, so
+    // the sequential helper just clears deadlines (a no-op) until
+    // metadata arrives; the setters then apply a real start piece.
+    // apply_common_params() already set the sequential flag from
+    // settings when enabled.
+    apply_bandwidth_priority(added, 0); // default: normal -> 128
+    apply_sequential_download_deadlines(added, settings.sequential_download, -1);
     return AddOutcome{id, false};
 }
 
@@ -1307,10 +1409,15 @@ void TorrentStore::set_paused(int id, bool paused)
 void TorrentStore::set_bandwidth_priority(int id, int priority)
 {
     record_edit(id);
+    priority = std::clamp(priority, -1, 1);
+    if (auto const found = handle(id))
+    {
+        apply_bandwidth_priority(*found, priority);
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     if (auto const it = metas_.find(id); it != metas_.end())
     {
-        it->second.bandwidth_priority = std::clamp(priority, -1, 1);
+        it->second.bandwidth_priority = priority;
     }
 }
 
@@ -1362,7 +1469,8 @@ void TorrentStore::set_group(int id, std::string const& group)
 void TorrentStore::set_sequential_download(int id, bool enabled)
 {
     record_edit(id);
-    if (auto const found = handle(id))
+    auto const found = handle(id);
+    if (found)
     {
         // 2.0.16: no set_sequential_download() on the handle except
         // the deprecated one; toggle the flag instead.
@@ -1375,10 +1483,21 @@ void TorrentStore::set_sequential_download(int id, bool enabled)
             found->unset_flags(lt::torrent_flags::sequential_download);
         }
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto const it = metas_.find(id); it != metas_.end())
+    int stored_from_piece = -1;
     {
-        it->second.sequential_download = enabled;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto const it = metas_.find(id); it != metas_.end())
+        {
+            it->second.sequential_download = enabled;
+            stored_from_piece = it->second.sequential_download_from_piece;
+        }
+    }
+    // Re-apply (or clear) deadlines for a previously stored
+    // starting piece, so toggling sequential after
+    // set_sequential_download_from_piece() takes effect too.
+    if (found)
+    {
+        apply_sequential_download_deadlines(*found, enabled, stored_from_piece);
     }
 }
 
@@ -2509,12 +2628,23 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         }
         Settings settings;
         std::filesystem::path current_dir;
+        bool do_recheck = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             settings = settings_;
             if (auto const it = metas_.find(id); it != metas_.end())
             {
                 current_dir = it->second.download_dir;
+            }
+            // A finish following a post-completion recheck is the
+            // recheck itself finishing: consume the pending marker
+            // (whether or not the setting is still enabled) and skip
+            // the recheck, so it does not loop.
+            bool const recheck_pending = complete_recheck_pending_.erase(id) != 0;
+            do_recheck = !recheck_pending && settings.torrent_complete_verify_enabled;
+            if (do_recheck)
+            {
+                complete_recheck_pending_.insert(id);
             }
         }
         if (settings.script_torrent_done_enabled)
@@ -2534,6 +2664,10 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
             {
                 it->second.download_dir = settings.download_dir;
             }
+        }
+        if (do_recheck)
+        {
+            a->handle.force_recheck();
         }
     }
     else if (auto const* a = lt::alert_cast<lt::state_changed_alert>(alert))
@@ -2559,6 +2693,18 @@ std::map<std::pair<int, std::string>, TrackerTimes> TorrentStore::tracker_times(
 {
     std::lock_guard<std::mutex> lock(mutex_);
     return tracker_times_;
+}
+
+std::optional<std::int64_t> TorrentStore::idle_seconds_since_activity(int id) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto const it = last_activity_.find(id);
+    if (it == last_activity_.end())
+    {
+        return std::nullopt;
+    }
+    return std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - it->second).count());
 }
 
 void TorrentStore::write_torrents_json(std::vector<TorrentMeta> const& snapshot)
@@ -2685,6 +2831,16 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
     if (auto const progress = root.dict_find_dict("progress"))
     {
         apply_transmission_progress(params, ti, progress);
+        bool const full_verify = [&] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return settings_.torrent_added_verify_mode == "full";
+        }();
+        if (full_verify)
+        {
+            // Ignore resume progress: libtorrent rechecks all files on add.
+            params.have_pieces.clear();
+            params.unfinished_pieces.clear();
+        }
     }
     // File priorities: `dnd` (do-not-download) beats `priority`
     // (-1 low / 0 normal / 1 high), mirroring set_file_priority.
@@ -2890,6 +3046,18 @@ void TorrentStore::restore_resume()
         {
             return;
         }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (settings_.torrent_added_verify_mode == "full")
+            {
+                // Ignore resume progress: libtorrent rechecks all files on add.
+                params.have_pieces.clear();
+                if (!params.unfinished_pieces.empty())
+                {
+                    params.unfinished_pieces.clear();
+                }
+            }
+        }
         if (!params.ti)
         {
             // Resume data carries no metainfo: reload the .torrent
@@ -2992,24 +3160,29 @@ void TorrentStore::restore_resume()
                 {
                     set_peer_limit(id, j.value("peer_limit", 0));
                 }
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (auto const it = metas_.find(id); it != metas_.end())
                 {
-                    it->second.added_date = j.value("added_date", std::int64_t{0});
-                    it->second.edit_date = j.value("edit_date", std::int64_t{0});
-                    it->second.start_date = j.value("start_date", std::int64_t{0});
-                    it->second.source = j.value("source", std::string{});
-                    if (!j.value("torrent_file", std::string{}).empty())
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (auto const it = metas_.find(id); it != metas_.end())
                     {
-                        it->second.torrent_file = j.value("torrent_file", std::string{});
-                    }
-                    it->second.sequential_download_from_piece =
-                        j.value("sequential_download_from_piece", -1);
-                    if (!j.value("download_dir", std::string{}).empty())
-                    {
-                        it->second.download_dir = j.value("download_dir", std::string{});
+                        it->second.added_date = j.value("added_date", std::int64_t{0});
+                        it->second.edit_date = j.value("edit_date", std::int64_t{0});
+                        it->second.start_date = j.value("start_date", std::int64_t{0});
+                        it->second.source = j.value("source", std::string{});
+                        if (!j.value("torrent_file", std::string{}).empty())
+                        {
+                            it->second.torrent_file = j.value("torrent_file", std::string{});
+                        }
+                        if (!j.value("download_dir", std::string{}).empty())
+                        {
+                            it->second.download_dir = j.value("download_dir", std::string{});
+                        }
                     }
                 }
+                // Via the setter (not a direct assignment) so the
+                // piece deadlines are applied too; sequential was
+                // already restored by set_sequential_download() above.
+                set_sequential_download_from_piece(
+                    id, j.value("sequential_download_from_piece", -1));
                 break;
             }
         }

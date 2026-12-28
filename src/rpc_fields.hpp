@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ctime>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -71,6 +72,16 @@
 // field is requested (or `fields` is empty). An invalid handle or a
 // throwing status() falls back to `meta` and zero values.
 //
+// The trailing parameters feed only `eta_idle` and keep the existing
+// callers working when omitted: `settings` supplies the session idle
+// limit for modes 0 (session, only when idle_seeding_limit_enabled)
+// and 1 (global, enable ignored); with nullptr only the per-torrent
+// mode 2 limit (meta.seed_idle_limit) resolves, so modes 0/1 report
+// -1. `last_activity` is the last observed download/upload activity
+// in epoch seconds (TorrentStore's last_activity_ sweep); 0 means
+// unknown, in which case meta.start_date is the idle baseline and
+// -1 is reported when that is unknown too.
+//
 // Implemented (primary snake_case names; hyphenated / camelCase
 // spellings are accepted as aliases):
 //   id, name, info_hash (alias hash_string), download_dir,
@@ -95,8 +106,8 @@
 //   file_count, priorities, wanted, bytes_completed, peers_from,
 //   webseeds, webseeds_ex, webseeds_sending_to_us, magnet_link,
 //   manual_announce_time, edit_date, start_date, source, torrent_file,
-//   pieces, have_unchecked. 79 of the 81 upstream fields; omitted
-//   (see docs/rpc-parity.md): eta_idle, primary_mime_type.
+//   pieces, have_unchecked, eta_idle, primary_mime_type. All 81
+//   upstream fields (see docs/rpc-parity.md).
 // Nested objects are built from handle.trackers() (2.0.16 has no
 // get_tracker_info()), get_peer_info(), file_progress() and
 // get_file_priorities(); see rpc_fields.cpp notes.
@@ -106,7 +117,8 @@
 nlohmann::json torrent_get_json(
     libtorrent::torrent_handle const& handle, TorrentMeta const& meta,
     std::vector<std::string> const& fields,
-    std::map<std::pair<int, std::string>, TrackerTimes> const* tracker_times = nullptr);
+    std::map<std::pair<int, std::string>, TrackerTimes> const* tracker_times = nullptr,
+    Settings const* settings = nullptr, std::time_t last_activity = 0);
 
 // One session object for session-get, from Settings plus a
 // session_status snapshot (for download_speed / upload_speed) and

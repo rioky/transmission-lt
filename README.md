@@ -73,14 +73,12 @@ second one reads the same `resume/` and continues without re-checking.
 - **GUI last.** Qt/Gtk/web front-ends on top of the RPC daemon.
 - **Packaging.** Arch only so far: Windows installer, `.deb`/`.rpm`,
   macOS.
-- **Small RPC gaps.** `port-test` probes 8.8.8.8:53 instead of a real
-  NAT echo.
 - **Approximate fields** where libtorrent has no direct equivalent:
   `metadata_percent_complete` is binary (0.0/1.0 for magnets),
   `error`/`error_string`, some `peers_from` sources and
-  `webseeds_ex` rates. `eta_idle` and `primary_mime_type` are not
-  emitted yet; `bandwidth_priority` and
-  `sequential_download_from_piece` are stored but have no effect yet.
+  `webseeds_ex` rates. `eta_idle` is only computed when the sweep
+  has seen activity for the torrent; `primary_mime_type` is an
+  extension guess.
 - **Performance tuning** for very large libraries (thousands of
   torrents): `trackerStats` payload is still the heaviest field.
 

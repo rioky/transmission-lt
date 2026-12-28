@@ -4,11 +4,14 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <ctime>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <random>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -661,14 +664,76 @@ std::vector<int> resolve_ids(nlohmann::json const& args,
 
 // --- port-test -----------------------------------------------------------------
 
-// Best-effort port probe: a UDP socket bound to 0.0.0.0 (the peer
-// port when bindable, otherwise an ephemeral port since the daemon
-// usually holds peer_port itself), connected to 8.8.8.8:53, one
-// byte sent, true if any reply arrives within 1 second. This is an
-// outbound-reachability approximation, not a real NAT / router
-// port-mapping check like upstream's echo service.
-bool test_port(std::uint16_t peer_port)
+// Builds a minimal DNS A-query for "example.com": 12-byte header
+// (random transaction id, recursion desired, one question) followed
+// by the wire-format name and QTYPE=A / QCLASS=IN. The reply only
+// counts if its first two bytes echo the transaction id, so a stray
+// packet on the socket cannot fake a successful probe.
+std::array<unsigned char, 30> build_dns_a_query(std::uint16_t transaction_id)
 {
+    std::array<unsigned char, 30> query{};
+    auto put16 = [&query](std::size_t offset, std::uint16_t value) {
+        query[offset] = static_cast<unsigned char>(value >> 8);
+        query[offset + 1] = static_cast<unsigned char>(value & 0xFFu);
+    };
+    put16(0, transaction_id);
+    put16(2, 0x0100); // RD: recursion desired
+    put16(4, 1);      // QDCOUNT
+    // ANCOUNT / NSCOUNT / ARCOUNT stay zero.
+    std::size_t offset = 12;
+    auto put_label = [&query, &offset](std::string_view label) {
+        query[offset++] = static_cast<unsigned char>(label.size());
+        std::copy(label.begin(), label.end(), query.data() + offset);
+        offset += label.size();
+    };
+    put_label("example");
+    put_label("com");
+    query[offset++] = 0; // root label terminates the name
+    put16(offset, 1);    // QTYPE A
+    offset += 2;
+    put16(offset, 1); // QCLASS IN
+    return query;
+}
+
+std::uint16_t random_transaction_id()
+{
+    std::random_device device;
+    return static_cast<std::uint16_t>(device());
+}
+
+// `timeval` for the time left until a deadline, clamped to at least
+// 1 us so a sub-microsecond remainder still waits instead of polling.
+timeval timeval_from_remaining(std::chrono::steady_clock::duration remaining)
+{
+    if (remaining <= std::chrono::steady_clock::duration::zero())
+    {
+        return timeval{0, 0};
+    }
+    auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(remaining).count();
+    if (microseconds <= 0)
+    {
+        microseconds = 1;
+    }
+    return timeval{static_cast<long>(microseconds / 1'000'000),
+                  static_cast<long>(microseconds % 1'000'000)};
+}
+
+// NAT probe: a UDP socket bound to the peer port when bindable,
+// otherwise an ephemeral port since the daemon usually holds
+// peer_port itself, sends a DNS A-query for "example.com" to a
+// public resolver on port 53 and waits up to 2 seconds (per
+// server) for a reply echoing the query's transaction id. Only a
+// matching-id reply counts, so the packet having to come back to
+// the peer port proves the router forwards that port. IPv4 probes
+// 8.8.8.8 then 1.1.1.1; IPv6 probes 2001:4860:4860::8888 then
+// 2606:4700:4700::1111, each with a fresh transaction id.
+bool test_port(std::uint16_t peer_port, bool ipv6)
+{
+    static constexpr std::array<char const*, 2> k_ipv4_servers{"8.8.8.8", "1.1.1.1"};
+    static constexpr std::array<char const*, 2> k_ipv6_servers{
+        "2001:4860:4860::8888", "2606:4700:4700::1111"};
+    auto const& servers = ipv6 ? k_ipv6_servers : k_ipv4_servers;
+
 #if defined(_WIN32)
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
@@ -680,7 +745,7 @@ bool test_port(std::uint16_t peer_port)
         ~WinsockGuard() { WSACleanup(); }
     } guard;
 
-    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET sock = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock == INVALID_SOCKET)
     {
         return false;
@@ -691,40 +756,98 @@ bool test_port(std::uint16_t peer_port)
         ~SocketGuard() { closesocket(sock); }
     } socket_guard{sock};
 
-    timeval timeout{1, 0};
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&timeout),
-               sizeof(timeout));
-
-    sockaddr_in bind_addr{};
-    bind_addr.sin_family = AF_INET;
-    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind_addr.sin_port = htons(peer_port);
-    if (peer_port != 0 && bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr))
-            == SOCKET_ERROR)
+    sockaddr_storage bind_addr{};
+    socklen_t bind_len = 0;
+    auto fill_bind = [&](std::uint16_t port) {
+        if (ipv6)
+        {
+            auto* addr = reinterpret_cast<sockaddr_in6*>(&bind_addr);
+            addr->sin6_family = AF_INET6;
+            addr->sin6_addr = in6addr_any;
+            addr->sin6_port = htons(port);
+            bind_len = sizeof(*addr);
+        }
+        else
+        {
+            auto* addr = reinterpret_cast<sockaddr_in*>(&bind_addr);
+            addr->sin_family = AF_INET;
+            addr->sin_addr.s_addr = htonl(INADDR_ANY);
+            addr->sin_port = htons(port);
+            bind_len = sizeof(*addr);
+        }
+    };
+    fill_bind(peer_port);
+    if (peer_port != 0 && bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), bind_len) == SOCKET_ERROR)
     {
-        bind_addr.sin_port = 0; // peer_port held by the session: use ephemeral
-        if (bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) == SOCKET_ERROR)
+        fill_bind(0); // peer_port held by the session: use ephemeral
+        if (bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), bind_len) == SOCKET_ERROR)
         {
             return false;
         }
     }
 
-    sockaddr_in dest{};
-    dest.sin_family = AF_INET;
-    dest.sin_port = htons(53);
-    dest.sin_addr.s_addr = inet_addr("8.8.8.8");
-    if (connect(sock, reinterpret_cast<sockaddr*>(&dest), sizeof(dest)) != 0)
+    for (char const* server : servers)
     {
-        return false;
+        sockaddr_storage dest{};
+        socklen_t dest_len = 0;
+        if (ipv6)
+        {
+            auto* addr = reinterpret_cast<sockaddr_in6*>(&dest);
+            addr->sin6_family = AF_INET6;
+            addr->sin6_port = htons(53);
+            if (inet_pton(AF_INET6, server, &addr->sin6_addr) != 1)
+            {
+                continue;
+            }
+            dest_len = sizeof(*addr);
+        }
+        else
+        {
+            auto* addr = reinterpret_cast<sockaddr_in*>(&dest);
+            addr->sin_family = AF_INET;
+            addr->sin_port = htons(53);
+            if (inet_pton(AF_INET, server, &addr->sin_addr) != 1)
+            {
+                continue;
+            }
+            dest_len = sizeof(*addr);
+        }
+        if (connect(sock, reinterpret_cast<sockaddr*>(&dest), dest_len) != 0)
+        {
+            continue;
+        }
+        std::uint16_t const transaction_id = random_transaction_id();
+        std::array<unsigned char, 30> const query = build_dns_a_query(transaction_id);
+        if (send(sock, reinterpret_cast<char const*>(query.data()), static_cast<int>(query.size()), 0)
+            != static_cast<int>(query.size()))
+        {
+            continue;
+        }
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            timeval timeout = timeval_from_remaining(deadline - std::chrono::steady_clock::now());
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&timeout),
+                       sizeof(timeout));
+            char buffer[512];
+            int const received = recv(sock, buffer, sizeof(buffer), 0);
+            if (received <= 0)
+            {
+                break; // timeout or error: try the next server
+            }
+            if (received >= 2
+                && ((static_cast<std::uint16_t>(static_cast<unsigned char>(buffer[0])) << 8)
+                        | static_cast<std::uint16_t>(static_cast<unsigned char>(buffer[1])))
+                    == transaction_id)
+            {
+                return true;
+            }
+            // Stray / mismatched reply: keep waiting until the deadline.
+        }
     }
-    if (send(sock, " ", 1, 0) != 1)
-    {
-        return false;
-    }
-    char buffer[64];
-    return recv(sock, buffer, sizeof(buffer), 0) > 0;
+    return false;
 #else
-    int sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int sock = ::socket(ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0)
     {
         return false;
@@ -735,36 +858,94 @@ bool test_port(std::uint16_t peer_port)
         ~SocketGuard() { ::close(sock); }
     } socket_guard{sock};
 
-    timeval timeout{1, 0};
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-
-    sockaddr_in bind_addr{};
-    bind_addr.sin_family = AF_INET;
-    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind_addr.sin_port = htons(peer_port);
-    if (peer_port != 0 && ::bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) < 0)
+    sockaddr_storage bind_addr{};
+    socklen_t bind_len = 0;
+    auto fill_bind = [&](std::uint16_t port) {
+        if (ipv6)
+        {
+            auto* addr = reinterpret_cast<sockaddr_in6*>(&bind_addr);
+            addr->sin6_family = AF_INET6;
+            addr->sin6_addr = in6addr_any;
+            addr->sin6_port = htons(port);
+            bind_len = sizeof(*addr);
+        }
+        else
+        {
+            auto* addr = reinterpret_cast<sockaddr_in*>(&bind_addr);
+            addr->sin_family = AF_INET;
+            addr->sin_addr.s_addr = htonl(INADDR_ANY);
+            addr->sin_port = htons(port);
+            bind_len = sizeof(*addr);
+        }
+    };
+    fill_bind(peer_port);
+    if (peer_port != 0 && ::bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), bind_len) < 0)
     {
-        bind_addr.sin_port = 0; // peer_port held by the session: use ephemeral
-        if (::bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) < 0)
+        fill_bind(0); // peer_port held by the session: use ephemeral
+        if (::bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), bind_len) < 0)
         {
             return false;
         }
     }
 
-    sockaddr_in dest{};
-    dest.sin_family = AF_INET;
-    dest.sin_port = htons(53);
-    dest.sin_addr.s_addr = inet_addr("8.8.8.8");
-    if (::connect(sock, reinterpret_cast<sockaddr*>(&dest), sizeof(dest)) != 0)
+    for (char const* server : servers)
     {
-        return false;
+        sockaddr_storage dest{};
+        socklen_t dest_len = 0;
+        if (ipv6)
+        {
+            auto* addr = reinterpret_cast<sockaddr_in6*>(&dest);
+            addr->sin6_family = AF_INET6;
+            addr->sin6_port = htons(53);
+            if (inet_pton(AF_INET6, server, &addr->sin6_addr) != 1)
+            {
+                continue;
+            }
+            dest_len = sizeof(*addr);
+        }
+        else
+        {
+            auto* addr = reinterpret_cast<sockaddr_in*>(&dest);
+            addr->sin_family = AF_INET;
+            addr->sin_port = htons(53);
+            if (inet_pton(AF_INET, server, &addr->sin_addr) != 1)
+            {
+                continue;
+            }
+            dest_len = sizeof(*addr);
+        }
+        if (::connect(sock, reinterpret_cast<sockaddr*>(&dest), dest_len) != 0)
+        {
+            continue;
+        }
+        std::uint16_t const transaction_id = random_transaction_id();
+        std::array<unsigned char, 30> const query = build_dns_a_query(transaction_id);
+        if (::send(sock, query.data(), query.size(), 0) != static_cast<ssize_t>(query.size()))
+        {
+            continue;
+        }
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            timeval timeout = timeval_from_remaining(deadline - std::chrono::steady_clock::now());
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            char buffer[512];
+            int const received = ::recv(sock, buffer, sizeof(buffer), 0);
+            if (received <= 0)
+            {
+                break; // timeout or error: try the next server
+            }
+            if (received >= 2
+                && ((static_cast<std::uint16_t>(static_cast<unsigned char>(buffer[0])) << 8)
+                        | static_cast<std::uint16_t>(static_cast<unsigned char>(buffer[1])))
+                    == transaction_id)
+            {
+                return true;
+            }
+            // Stray / mismatched reply: keep waiting until the deadline.
+        }
     }
-    if (::send(sock, " ", 1, 0) != 1)
-    {
-        return false;
-    }
-    char buffer[64];
-    return ::recv(sock, buffer, sizeof(buffer), 0) > 0;
+    return false;
 #endif
 }
 
@@ -1128,7 +1309,13 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             {
                 continue; // skip metas whose handle is invalid
             }
-            torrents.push_back(torrent_get_json(*handle, *found->second, fields, &tracker_times));
+            std::time_t last_activity = 0;
+            if (auto const idle = store_.idle_seconds_since_activity(id); idle.has_value())
+            {
+                last_activity = std::time(nullptr) - *idle;
+            }
+            torrents.push_back(torrent_get_json(*handle, *found->second, fields, &tracker_times,
+                                                &settings_, last_activity));
         }
         // Only "recently-active" drains the removed list (and reports
         // it); "all" and explicit ids leave it for the next such call.
@@ -1588,7 +1775,18 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
 
     if (normalized == "port-test")
     {
-        return nlohmann::json{{"port-is-open", test_port(settings_.peer_port)}};
+        // "ip-protocol" (or "ip_protocol"): "ipv6" probes the IPv6
+        // resolver; "ipv4" or absent probes IPv4. Echo the family
+        // actually used when a valid one was requested.
+        std::optional<std::string> const protocol = get_string_arg(arguments, "ip-protocol");
+        std::string const normalized_protocol = protocol.has_value() ? lowercased(*protocol) : "";
+        bool const ipv6 = normalized_protocol == "ipv6";
+        nlohmann::json result{{"port-is-open", test_port(settings_.peer_port, ipv6)}};
+        if (normalized_protocol == "ipv4" || normalized_protocol == "ipv6")
+        {
+            result["ip-protocol"] = normalized_protocol;
+        }
+        return result;
     }
 
     if (normalized == "blocklist-size")

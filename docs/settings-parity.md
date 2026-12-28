@@ -13,7 +13,7 @@ Status legend:
 - **stored** — loaded, kept, reported by `session-get` / settable via
   `session-set`, but no runtime effect yet.
 
-84 known keys: ~71 full, ~3 approx, ~10 stored.
+84 known keys: ~73 full, ~3 approx, ~8 stored.
 
 ## Session settings
 
@@ -68,8 +68,8 @@ Status legend:
 | `speed-limit-up` | 100 KiB/s | full | `upload_rate_limit` |
 | `speed-limit-up-enabled` | `false` | full | applied only when enabled |
 | `tcp-enabled` | `true` | approx | derived from `preferred-transports` |
-| `torrent-added-verify-mode` | `fast` | stored | resume fast/full not applied |
-| `torrent-complete-verify-enabled` | `false` | stored | no post-completion recheck hook |
+| `torrent-added-verify-mode` | `fast` | full | `fast` trusts resume `have_pieces`; `full` clears them on restore for a full recheck |
+| `torrent-complete-verify-enabled` | `false` | full | `force_recheck()` on `torrent_finished_alert` (guarded against the recheck's own finish) |
 | `trash-original-torrent-files` | `false` | full | deletes the source `.torrent` after add |
 | `umask` | `022` | stored | POSIX `umask()` not applied |
 | `upload-slots-per-torrent` | 8 | full | `set_max_uploads()` on add |
@@ -126,8 +126,6 @@ Status legend:
 
 1. `rename-partial-files` — libtorrent 2.0.16 has no
    `incomplete_files_ext`; rename files on pause instead.
-2. `torrent-added-verify-mode` / `torrent-complete-verify-enabled` —
-   fast/full resume and post-completion recheck.
-3. `umask`, `sleep-per-seconds-during-verify`,
+2. `umask`, `sleep-per-seconds-during-verify`,
    `scrape-paused-torrents-enabled`, `ip-endpoints-*`,
    `peer-congestion-algorithm` — small or cosmetic; keep stored.

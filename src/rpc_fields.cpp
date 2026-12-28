@@ -346,12 +346,125 @@ std::int64_t epoch_from_clock_time(libtorrent::time_point32 value)
     return static_cast<std::int64_t>(std::time(nullptr)) + delta.count();
 }
 
+// Effective idle-seeding limit in minutes, replicating
+// TorrentStore::effective_idle_limit_minutes: mode 2 is the
+// per-torrent value, mode 1 the session value (enable ignored),
+// mode 0 the session value only when idle_seeding_limit_enabled.
+// -1 when unlimited or when a session value is needed but `settings`
+// was not passed.
+double effective_idle_limit_minutes(TorrentMeta const& meta, Settings const* settings)
+{
+    switch (meta.seed_idle_mode)
+    {
+        case 1:
+            return settings ? static_cast<double>(settings->idle_seeding_limit) : -1.0;
+        case 2:
+            return static_cast<double>(meta.seed_idle_limit);
+        default: // 0 session
+            return settings && settings->idle_seeding_limit_enabled
+                ? static_cast<double>(settings->idle_seeding_limit) : -1.0;
+    }
+}
+
+// eta_idle, as upstream reports it: -1 unless the torrent is seeding
+// (not paused), uploading at < 1 B/s and an idle-seeding limit
+// applies; then the seconds left until that limit fires, i.e. the
+// limit minus the time since the last activity. The activity
+// baseline is `last_activity` (epoch seconds, 0 = unknown), falling
+// back to meta.start_date; with neither, -1. An elapsed idle time
+// past the limit reports 0, matching upstream's idle_seconds_left.
+std::int64_t compute_eta_idle(libtorrent::torrent_status const& status, TorrentMeta const& meta,
+                              Settings const* settings, std::time_t last_activity)
+{
+    if (bool(status.flags & libtorrent::torrent_flags::paused))
+    {
+        return -1;
+    }
+    bool const seeding = status.is_seeding || status.is_finished
+        || status.state == libtorrent::torrent_status::seeding
+        || status.state == libtorrent::torrent_status::finished;
+    if (!seeding || status.upload_payload_rate >= 1)
+    {
+        return -1;
+    }
+    double const idle_minutes = effective_idle_limit_minutes(meta, settings);
+    if (idle_minutes < 0.0)
+    {
+        return -1;
+    }
+    std::time_t const baseline = last_activity > 0 ? last_activity
+        : (meta.start_date > 0 ? static_cast<std::time_t>(meta.start_date) : std::time_t{0});
+    if (baseline == std::time_t{0})
+    {
+        return -1;
+    }
+    std::int64_t const limit_seconds = static_cast<std::int64_t>(idle_minutes * 60.0);
+    std::int64_t const idle_seconds =
+        std::max<std::int64_t>(0, static_cast<std::int64_t>(std::time(nullptr) - baseline));
+    return limit_seconds > idle_seconds ? limit_seconds - idle_seconds : std::int64_t{0};
+}
+
+// primary_mime_type: a guess from the first non-pad file with a
+// non-empty path, by extension (case-insensitive). Unknown extension
+// or no such file -> "".
+std::string primary_mime_type(libtorrent::torrent_info const& info)
+{
+    auto const& files = info.files();
+    for (int i = 0; i < files.num_files(); ++i)
+    {
+        auto const idx = libtorrent::file_index_t(i);
+        if (files.pad_file_at(idx))
+        {
+            continue;
+        }
+        std::string const path = files.file_path(idx, "");
+        if (path.empty())
+        {
+            continue;
+        }
+        std::string_view const name(path);
+        auto const sep = name.find_last_of("/\\");
+        std::string_view const base = sep == std::string_view::npos
+            ? name : name.substr(sep + 1);
+        auto const dot = base.find_last_of('.');
+        if (dot == std::string_view::npos || dot == 0 || dot + 1 >= base.size())
+        {
+            return {};
+        }
+        std::string ext(base.substr(dot + 1));
+        for (auto& ch : ext)
+        {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (ext == "mkv") return "video/x-matroska";
+        if (ext == "mp4") return "video/mp4";
+        if (ext == "avi") return "video/x-msvideo";
+        if (ext == "mov") return "video/quicktime";
+        if (ext == "webm") return "video/webm";
+        if (ext == "mp3") return "audio/mpeg";
+        if (ext == "flac") return "audio/flac";
+        if (ext == "ogg") return "audio/ogg";
+        if (ext == "wav") return "audio/wav";
+        if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
+        if (ext == "png") return "image/png";
+        if (ext == "gif") return "image/gif";
+        if (ext == "webp") return "image/webp";
+        if (ext == "txt" || ext == "md") return "text/plain";
+        if (ext == "pdf") return "application/pdf";
+        if (ext == "zip") return "application/zip";
+        if (ext == "torrent") return "application/x-bittorrent";
+        return {};
+    }
+    return {};
+}
+
 } // namespace
 
 nlohmann::json torrent_get_json(
     libtorrent::torrent_handle const& handle, TorrentMeta const& meta,
     std::vector<std::string> const& fields,
-    std::map<std::pair<int, std::string>, TrackerTimes> const* tracker_times)
+    std::map<std::pair<int, std::string>, TrackerTimes> const* tracker_times,
+    Settings const* settings, std::time_t last_activity)
 {
     bool have_status = handle.is_valid();
     libtorrent::torrent_status status;
@@ -864,6 +977,19 @@ nlohmann::json torrent_get_json(
         }
     }
 
+    // eta_idle / primary_mime_type are cheap once status / info are
+    // resolved; only compute them when requested.
+    std::int64_t eta_idle = -1;
+    if (wants_field(fields, "eta_idle", {}) && have_status)
+    {
+        eta_idle = compute_eta_idle(status, meta, settings, last_activity);
+    }
+    std::string primary_mime;
+    if (wants_field(fields, "primary_mime_type", {}) && info)
+    {
+        primary_mime = primary_mime_type(*info);
+    }
+
     std::string magnet_link;
     if (!info_hash.empty())
     {
@@ -923,6 +1049,9 @@ nlohmann::json torrent_get_json(
     // added_date), last_announce_time (0), next_announce_time
     // (now + next_announce), percent_* (wanted/total bytes, see above),
     // left_until_done (total_wanted - total_wanted_done), eta,
+    // eta_idle (seeding + upload < 1 B/s + effective idle limit,
+    // see compute_eta_idle), primary_mime_type (extension guess
+    // from the first non-pad file),
     // availability (piece_availability, -1 overlay), peer_limit
     // (status.connections_limit, -1 -> 0), upload/download limits
     // (handle B/s -> KiB/s truncated), have_valid, is_stalled,
@@ -990,6 +1119,8 @@ nlohmann::json torrent_get_json(
                        {}});
     entries.push_back({"left_until_done", left_until_done, {}});
     entries.push_back({"eta", eta, {}});
+    entries.push_back({"eta_idle", eta_idle, {}});
+    entries.push_back({"primary_mime_type", primary_mime, {}});
     entries.push_back({"availability", availability, {}});
     entries.push_back({"upload_limit", upload_limit_kib, {}});
     entries.push_back({"upload_limited", upload_limited, {"upload_limit_enabled", "upload-limited-enabled"}});

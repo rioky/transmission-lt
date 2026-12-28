@@ -18,7 +18,7 @@ unchanged.
 | Surface | Count |
 |---|---|
 | RPC methods | 24 upstream (20 synchronous + 4 async in `rpcimpl.cc`); `transmission-lt` dispatches all 24 plus `blocklist-size` (`torrent-pause` is an alias for `torrent-stop`) |
-| `torrent-get` top-level fields | 79 of 81 upstream in code — missing `eta_idle`, `primary_mime_type`; plus 8 extras: `info_hash` (alias of `hash_string`), `total_uploaded`, `total_downloaded`, and legacy `seeders`, `leechers`, `last_announce_time`, `next_announce_time`, `announce_response` |
+| `torrent-get` top-level fields | All 81 upstream in code; plus 8 extras: `info_hash` (alias of `hash_string`), `total_uploaded`, `total_downloaded`, and legacy `seeders`, `leechers`, `last_announce_time`, `next_announce_time`, `announce_response` |
 | `torrent-get` nested objects | `peers` 20 distinct (22 spellings, incl. `client`/`flags` aliases), `tracker_stats` 29 (28 upstream + `scrape_last_peer_count`), `trackers` 5, `files` 5, `file_stats` 3, `webseeds_ex` 3, `peers_from` 8 |
 | `session-get` fields | 79 in code: all 62 upstream + 17 extras (settings-only `preallocation`, `proxy-url`, `rpc-*`, `message-level`, `umask`; session-stats-only `active-torrent-count`, `download-speed`, `upload-speed`) |
 | `session-set` fields | all 52 upstream (62 minus 10 getter-only) + 32 `settings.json`-only keys = 84 distinct destinations (85 spellings; `cache-size-mb` aliases `cache-size-mib`) |
@@ -128,7 +128,7 @@ means a side map keyed by torrent (persisted in the resume file).
 | `queue_move_top` / `queue_move_up` / `queue_move_down` / `queue_move_bottom` | No | core | `ids` | own download/seed queue order (§2 `queue_position`) |
 | `blocklist_update` | No | core | none → `total-size`, `last-updated-time` | fetch `blocklist_url`, parse into `lt::ip_filter`, apply per handle |
 | `blocklist_size` | No | core | none → `total-size`, `last-updated-time` | extra (not upstream): same values as `blocklist_update`, without refetching |
-| `port_test` | Yes | core | `ip_protocol?: ipv4\|ipv6` → `port_is_open`, `ip_protocol?` | UDP probe to 8.8.8.8:53 from the peer port (ephemeral if held), 1 s timeout — outbound-reachability approx., not a real NAT echo; `ip_protocol` ignored |
+| `port_test` | Yes | core | `ip_protocol?: ipv4\|ipv6` → `port_is_open`, `ip_protocol?` | DNS A-query from the peer port (ephemeral if held), reply matched by transaction id, 2 s per server; IPv4: 8.8.8.8:53 then 1.1.1.1:53, IPv6: Google/Cloudflare DNS — proves the router forwards the peer port |
 | `free_space` | Yes | core | `path` → `path`, `size_bytes`, `total_size` | `statvfs` on `path` |
 | `group_get` | No | second | `name?` (string or array) → `group` array of 6-field objects | own bandwidth groups |
 | `group_set` | No | second | `name` + up to 5 limit/honours keys | own groups; apply as `handle::set_upload/download_limit` to members (approx. — libtorrent has no groups) |
@@ -166,7 +166,7 @@ never match upstream exactly. The `torrent_status` / `torrent_handle`
 | `error` | int | `torrent_status::errc` | approx: `6` when `errc` is set, else `0` (full 0–6 mapping not done) |
 | `error_string` | string | `torrent_status::errc` | approx: `errc.message()`, else `""` |
 | `eta` | int | derived | approx: `left_until_done / download_payload_rate`, `-1` when seeding or rate 0 |
-| `eta_idle` | int | — | **missing**: not emitted (time until idle-seed or ratio stop would fire) |
+| `eta_idle` | int | — | `-1` unless seeding, not paused, upload < 1 B/s and an idle limit applies; then seconds left until it fires (sweep's `last_activity_` baseline, `start_date` fallback) |
 | `file_count` | int | `entry` / `torrent_info::num_files()` | easy |
 | `files` | array\<object\> | `entry` files + `handle::file_progress()` | medium: `begin_piece`/`end_piece` computed from file offset ÷ piece size; `bytes_completed` from `file_progress()` |
 | `file_stats` | array\<object\> | `handle::file_progress()` + `file_priorities()` | medium: `priority` maps libtorrent 0/1/2/7 → -1/0/1; `wanted` = priority ≠ 0 |
@@ -197,7 +197,7 @@ never match upstream exactly. The `torrent_status` / `torrent_handle`
 | `piece_count` | int | `entry` / `torrent_info::num_pieces()` | easy |
 | `piece_size` | int | `entry` / `torrent_info::piece_length()` | easy |
 | `pieces` | base64 string | `torrent_status::pieces` | easy: base64 bitfield from the status bitfield, MSB first |
-| `primary_mime_type` | string | — | **missing**: not emitted (would be an extension guess from the first file) |
+| `primary_mime_type` | string | — | Extension guess from the first non-pad file (video/audio/image/text/pdf/zip/torrent); `""` for unknown or no files |
 | `priorities` | array\<int\> | `handle::file_priorities()` | medium: map 0/1/2/7 → -1/0/1 (7 = compact/sequential → 0) |
 | `queue_position` | int | own state | **hard**: separate download and seed queues; `start_now` bypass, stalled handling |
 | `rate_download` | int | `torrent_status::download_payload_rate` | easy |

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <libtorrent/alert_types.hpp>
@@ -40,7 +41,7 @@ struct TorrentMeta
     int queue_position = 0; // index in the torrent's current queue, 0 if not queued
     bool queued = false; // in a queue and past its active slot (position >= queue size, queue enabled)
     // Own state (M3): libtorrent has no equivalent for most of these.
-    int bandwidth_priority = 0; // -1 low, 0 normal, 1 high
+    int bandwidth_priority = 0; // -1 low, 0 normal, 1 high; applied as 0/128/255 via set_priority (ABI 1)
     bool honors_session_limits = true;
     double seed_ratio_limit = -1.0; // -1 = unset (mode 0/1 falls back to the session default)
     int seed_ratio_mode = 0; // 0 session, 1 global, 2 per-torrent
@@ -202,10 +203,11 @@ public:
     void set_seed_idle(int id, int limit_minutes, int mode);
     void set_group(int id, std::string const& group);
     void set_sequential_download(int id, bool enabled);
-    // Sequential download starting at `piece` (-1 = from the start,
-    // the torrent-set / torrent-add default). Stored and reported;
-    // the handle flag is toggled on, piece deadlines are left to
-    // libtorrent's sequential mode.
+    // Sequential download starting at `piece` (-1 = unset). Stored and
+    // reported; when sequential download is enabled and `piece` >= 0,
+    // piece deadlines are set from `piece` onward (1000 ms apart) so
+    // the starting piece is prioritized first. When sequential is off
+    // or `piece` is -1, piece deadlines are cleared.
     void set_sequential_download_from_piece(int id, int piece);
     // Moves a torrent to `position` (clamped) within its own queue.
     void queue_move_to(int id, int position);
@@ -290,6 +292,10 @@ public:
     void save_stats();
     // Snapshot of per-tracker announce/scrape times (see TrackerTimes).
     std::map<std::pair<int, std::string>, TrackerTimes> tracker_times() const;
+    // Seconds since the last observed download/upload activity for
+    // `id` (the sweep's last_activity_ baseline); nullopt when the
+    // sweep has not seen activity for it yet.
+    std::optional<std::int64_t> idle_seconds_since_activity(int id) const;
     // Resumes queued torrents inside the active slots (first
     // download-queue-size / seed-queue-size, or all when the queue
     // is disabled) and pauses the rest. Called after every queue
@@ -323,6 +329,12 @@ private:
     std::size_t blocklist_count_ = 0;
     std::int64_t blocklist_updated_ = 0;
     std::atomic<int> pending_resumes_{0};
+    // Ids whose post-completion recheck (torrent_complete_verify_enabled)
+    // is pending: inserted before force_recheck() on
+    // torrent_finished_alert, erased when the recheck finishes and the
+    // alert fires again, so the second finish does not recheck again.
+    // Guarded by mutex_.
+    std::unordered_set<int> complete_recheck_pending_;
     std::map<std::pair<int, std::string>, TrackerTimes> tracker_times_;
     // Queue helpers; caller holds mutex_ unless noted.
     void enqueue_locked(int id, bool seed_queue);

@@ -1,5 +1,7 @@
 #include "settings_map.hpp"
 
+#include <libtorrent/alert.hpp>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -59,9 +61,9 @@ std::uint32_t alert_mask_for_message_level(std::string const& level)
     }
     if (level == "trace")
     {
-        return static_cast<std::uint32_t>(alert_category_t::all());
+        return static_cast<std::uint32_t>(libtorrent::alert_category_t::all());
     }
-    auto mask = alert_category_t::all();
+    auto mask = libtorrent::alert_category_t::all();
     mask &= ~session_log;
     mask &= ~torrent_log;
     mask &= ~peer_log;
