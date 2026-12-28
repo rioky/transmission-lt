@@ -54,7 +54,8 @@
 //   * blocklist_*: session::set_ip_filter(), loaded from blocklist_url.
 //   * ip_endpoints_*: Transmission IP-discovery URLs; libtorrent has
 //     no equivalent (announce_ip is the only tracker-IP knob).
-//   * peer_congestion_algorithm, message_level (alert_mask is a
+//   * peer_congestion_algorithm (mapped onto utp_gain_factor only),
+//     message_level (alert_mask is a
 //     category bitmask, not a verbosity level), umask,
 //     torrent_complete_verify_enabled, torrent_added_verify_mode,
 //     idle_seeding_limit(_enabled), queue_stalled_*,

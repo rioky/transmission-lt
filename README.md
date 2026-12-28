@@ -62,7 +62,8 @@ second one reads the same `resume/` and continues without re-checking.
   Setup installer (`packaging/`, `setup/windows/`): shared
   `~/.config/transmission-daemon` config dir on Linux,
   `Conflicts=transmission-daemon.service` so both daemons never run at
-  once. Releases are tagged (`v0.1.7` is current).
+  once. Releases are tagged (`v0.2.0` is current) and ship Arch, Debian,
+  RPM and Windows installer packages built from the tag.
 - **RPC details (M16).** `rpc-host-whitelist` (exact addresses, CIDR
   ranges, `*`) and `anti-brute-force` (pause after N failed logins)
   are enforced per remote address; `torrent-add` fetches `http://` /
@@ -71,9 +72,10 @@ second one reads the same `resume/` and continues without re-checking.
 
 ## TODO / known approximations
 
-- **GUI last.** Qt/Gtk/web front-ends on top of the RPC daemon.
-- **Packaging.** Arch only so far: Windows installer, `.deb`/`.rpm`,
-  macOS.
+- **GUI last.** Qt/Gtk/web front-ends on top of the RPC daemon
+  (0.2.0 closes the server work; GUI work starts in 0.2+).
+- **Packaging.** macOS only so far (Arch, Debian, RPM and Windows are
+  done).
 - **Approximate fields** where libtorrent has no direct equivalent:
   `metadata_percent_complete` is binary (0.0/1.0 for magnets),
   `error`/`error_string`, some `peers_from` sources and

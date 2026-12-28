@@ -13,7 +13,7 @@ Status legend:
 - **stored** — loaded, kept, reported by `session-get` / settable via
   `session-set`, but no runtime effect yet.
 
-84 known keys: ~73 full, ~3 approx, ~8 stored.
+84 known keys: 71 full, 5 approx, 6 stored (82 table rows; two keys share a row).
 
 **Spellings.** Upstream writes `settings.json` in two styles: Tr4
 (hyphenated keys, some values as ints) and Tr5 (snake_case keys).
@@ -55,7 +55,7 @@ snake_case and camelCase spellings, plus the same int forms;
 | `ip-endpoints-ipv6` | `https://ip6.transmissionbt.com/` | stored | startup-only fetch (when `announce-ip` empty + enabled); no libtorrent equivalent |
 | `lpd-enabled` | `true` | full | `settings_map` → `enable_lsd` |
 | `message-level` | `info` | full | mapped onto `alert_mask` (off / critical / error / warn / info / trace) |
-| `peer-congestion-algorithm` | `""` | stored | no direct libtorrent 2.0.16 knob (only uTP gain factors) |
+| `peer-congestion-algorithm` | `""` | approx | no TCP knob (OS handles it); mapped onto `utp_gain_factor` (bbr/htcp/westwood 4, cubic 3, reno 2) |
 | `peer-limit-global` | 200 | full | `connections_limit` |
 | `peer-limit-per-torrent` | 50 | full | `set_max_connections()` on add and on `session-set` (torrents with an own `peer-limit` keep theirs) |
 | `peer-port` | 51413 | full | `listen_interfaces`; `session-set` re-applies live |
@@ -72,7 +72,7 @@ snake_case and camelCase spellings, plus the same int forms;
 | `queue-stalled-minutes` | 30 | full | sweep threshold |
 | `rename-partial-files` | `true` | full | `.part` suffix on pause, stripped on resume / completion |
 | `reqq` | 2000 | full | `max_out_request_queue` + `max_allowed_in_request_queue` |
-| `scrape-paused-torrents-enabled` | `true` | stored | no flag in libtorrent 2.0.16; no separate scrape timer |
+| `scrape-paused-torrents-enabled` | `true` | full | 15 s sweep calls `scrape_tracker(-1)` for paused torrents, at most once per 1800 s (libtorrent auto-scrapes only `auto_managed` torrents) |
 | `seed-queue-enabled` | `false` | full | own seed queue policy |
 | `seed-queue-size` | 10 | full | own seed queue slots |
 | `seed-ratio-limit` | 2.0 | full | sweep (modes 0/1/2) |
@@ -133,18 +133,14 @@ snake_case and camelCase spellings, plus the same int forms;
 
 | Key | Default | Status | Handling |
 |---|---|---|---|
-| `default-trackers` | `""` | approx | tiered list appended on add only; not re-applied on `session-set` / restore |
+| `default-trackers` | `""` | full | tiered list appended on add and re-applied to existing torrents on `session-set` (tier 0, deduped) |
 | `sequential-download` | `false` | full | `sequential_download` flag on add and on `session-set` (session-set is authoritative for existing torrents) |
 | `start-added-torrents` | `true` | full | default `paused` on add |
 
 ## Gaps to close (in rough priority order)
 
-1. `scrape-paused-torrents-enabled` — no consumer yet; libtorrent
-   auto-scrapes only `auto_managed` torrents, and this store clears
-   that flag on add.
-2. `peer-congestion-algorithm` — no libtorrent equivalent (uTP
-   gain factors only); keep stored.
-3. `cache-size-mb` / `sleep-per-seconds-during-verify` — mapped but
+1. `cache-size-mb` / `sleep-per-seconds-during-verify` — mapped but
    without a consumer in libtorrent 2.0.16; keep stored.
-4. `default-trackers` — not re-applied to existing torrents on
-   `session-set` / restore.
+2. `rpc-socket-mode` — HTTP only, no unix socket.
+3. `ip-endpoints-ipv4` / `-ipv6` — startup-only discovery, no runtime
+   re-fetch.

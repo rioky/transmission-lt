@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <cstdlib>
@@ -39,8 +41,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <arpa/inet.h>
 #include <sys/socket.h>
 #include <netdb.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -1581,6 +1585,224 @@ void test_m25()
     std::cout << "m25 OK\n";
 }
 
+// Minimal UDP tracker answering only scrape requests (BEP 15):
+// complete=3, incomplete=2, downloaded=1 per hash. Counts requests
+// so tests can see when scrape_paused_torrents() actually fires.
+struct UdpScrapeServer
+{
+    std::atomic<int> requests{0};
+    std::atomic<bool> running{false};
+    std::thread thread;
+    int port = 0;
+
+    void start()
+    {
+        running.store(true);
+        thread = std::thread([this] {
+#if defined(_WIN32)
+            SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
+            assert(sock != INVALID_SOCKET);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            assert(bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            sockaddr_in bound{};
+            int bound_len = sizeof(bound);
+            assert(getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+            port = ntohs(bound.sin_port);
+            timeval tv{};
+            tv.tv_usec = 100000;
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&tv), sizeof(tv));
+#else
+            int sock = socket(AF_INET, SOCK_DGRAM, 0);
+            assert(sock >= 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            assert(bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            sockaddr_in bound{};
+            socklen_t bound_len = sizeof(bound);
+            assert(getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+            port = ntohs(bound.sin_port);
+            timeval tv{};
+            tv.tv_usec = 100000;
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char const*>(&tv), sizeof(tv));
+#endif
+            while (running.load())
+            {
+                char buf[2048];
+                sockaddr_in from{};
+#if defined(_WIN32)
+                int from_len = sizeof(from);
+#else
+                socklen_t from_len = sizeof(from);
+#endif
+                int const n = recvfrom(sock, buf, sizeof(buf), 0,
+                                       reinterpret_cast<sockaddr*>(&from), &from_len);
+                if (n <= 0)
+                {
+                    continue;
+                }
+                auto read32 = [&](std::size_t offset) -> std::uint32_t {
+                    return (static_cast<std::uint32_t>(static_cast<unsigned char>(buf[offset])) << 24)
+                         | (static_cast<std::uint32_t>(static_cast<unsigned char>(buf[offset + 1])) << 16)
+                         | (static_cast<std::uint32_t>(static_cast<unsigned char>(buf[offset + 2])) << 8)
+                         | static_cast<std::uint32_t>(static_cast<unsigned char>(buf[offset + 3]));
+                };
+                if (n < 16 || read32(8) != 1) // action 1 = scrape
+                {
+                    continue;
+                }
+                requests.fetch_add(1);
+                std::string reply(buf, 8); // echo the request id
+                auto put32 = [&reply](std::uint32_t value) {
+                    reply.push_back(static_cast<char>((value >> 24) & 0xff));
+                    reply.push_back(static_cast<char>((value >> 16) & 0xff));
+                    reply.push_back(static_cast<char>((value >> 8) & 0xff));
+                    reply.push_back(static_cast<char>(value & 0xff));
+                };
+                put32(1); // action
+                put32(1800); // interval
+                for (std::uint32_t i = 0; i < read32(12); ++i)
+                {
+                    put32(3); // complete
+                    put32(2); // incomplete
+                    put32(1); // downloaded
+                }
+                sendto(sock, reply.data(), static_cast<int>(reply.size()), 0,
+                       reinterpret_cast<sockaddr*>(&from), from_len);
+            }
+#if defined(_WIN32)
+            closesocket(sock);
+#else
+            close(sock);
+#endif
+        });
+        for (int i = 0; i < 100 && port == 0; ++i)
+        {
+            std.this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        assert(port > 0);
+    }
+
+    void stop()
+    {
+        running.store(false);
+        if (thread.joinable())
+        {
+            thread.join();
+        }
+    }
+};
+
+void test_m26()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m26-cfg";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m26-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    UdpScrapeServer scrape_server;
+    scrape_server.start();
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    assert(port > 0);
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+
+    // default_trackers are re-applied to torrents added before the
+    // session-set, not only at add time.
+    auto const metainfo = make_two_file_metainfo();
+    auto args = rpc_call(port, session_id, "torrent-add",
+                         {{"metainfo", encode_base64(std::string_view(
+                              reinterpret_cast<char const*>(metainfo.data()), metainfo.size()))},
+                          {"paused", true}});
+    int const torrent_id = args["torrent-added"]["id"].get<int>();
+    auto has_tracker = [&](std::string const& url) {
+        auto const trackers = get_torrent(port, session_id, torrent_id, {"trackers"})["trackers"];
+        for (auto const& tracker : trackers)
+        {
+            if (tracker.value("announce", std::string{}) == url)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    assert(has_tracker("udp://tracker.example:1337/announce"));
+    assert(!has_tracker("http://default.example/announce"));
+    rpc_call(port, session_id, "session-set",
+             {{"default-trackers",
+               "http://default.example/announce\n\nudp://tier2.example:1337/announce"}});
+    assert(has_tracker("http://default.example/announce"));
+    assert(has_tracker("udp://tier2.example:1337/announce"));
+    assert(has_tracker("udp://tracker.example:1337/announce"));
+
+    // scrape-paused-torrents-enabled drives paused scrapes.
+    std::string const hash = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    std::string const tracker_url = "udp://127.0.0.1:" + std::to_string(scrape_server.port) + "/announce";
+    std::string const magnet = "magnet:?xt=urn:btih:" + hash + "&dn=M26+Scrape&tr=udp%3A%2F%2F127.0.0.1%3A"
+        + std::to_string(scrape_server.port) + "%2Fannounce";
+    args = rpc_call(port, session_id, "torrent-add",
+                    {{"magnet-link", magnet}, {"paused", true}});
+    int const magnet_id = args["torrent-added"]["id"].get<int>();
+    auto const now = std::chrono::steady_clock::now();
+    store.scrape_paused_torrents(now);
+    bool scraped = false;
+    for (int i = 0; i < 100 && !scraped; ++i)
+    {
+        auto const times = store.tracker_times();
+        auto const it = times.find({magnet_id, tracker_url});
+        scraped = it != times.end() && it->second.scrape_last > 0
+            && it->second.scrape_peer_count == 5;
+        if (!scraped)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+    }
+    assert(scraped);
+    int const after_first = scrape_server.requests.load();
+    assert(after_first >= 1);
+    // Interval gate: an immediate re-drive sends nothing.
+    store.scrape_paused_torrents(now);
+    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+    assert(scrape_server.requests.load() == after_first);
+    // Disabled: no scrape even past the interval.
+    settings.scrape_paused_torrents_enabled = false;
+    store.set_settings(settings);
+    store.scrape_paused_torrents(now + std::chrono::hours{1});
+    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+    assert(scrape_server.requests.load() == after_first);
+    // Re-enabled and past the interval: scrapes again.
+    settings.scrape_paused_torrents_enabled = true;
+    store.set_settings(settings);
+    store.scrape_paused_torrents(now + std::chrono::hours{1});
+    for (int i = 0; i < 40 && scrape_server.requests.load() <= after_first; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+    assert(scrape_server.requests.load() > after_first);
+
+    scrape_server.stop();
+    server.stop();
+    engine.stop();
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m26 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -1610,6 +1832,7 @@ int main()
     test_m16();
     test_m17();
     test_m25();
+    test_m26();
 #if defined(_WIN32)
     WSACleanup();
 #endif

@@ -106,9 +106,10 @@ struct TorrentMeta
 // refresh_queue_activation() pauses/resumes handles to match the
 // slots, so promotion is real.
 //
-// set_settings() only affects torrents added afterwards; it does not
-// re-apply session-wide settings (Engine::apply_settings() does
-// that) nor retroactively change existing per-torrent limits.
+// set_settings() re-applies session-wide defaults to existing
+// torrents too: peer/upload caps, sequential download, PEX, and
+// default_trackers (Engine::apply_settings() handles the session
+// settings_pack itself).
 // Last announce/scrape activity per (torrent id, tracker URL),
 // recorded from libtorrent alerts (announce_infohash has no
 // last_* fields in 2.0.16). Epoch seconds, 0 = never seen.
@@ -296,6 +297,12 @@ public:
     // `id` (the sweep's last_activity_ baseline); nullopt when the
     // sweep has not seen activity for it yet.
     std::optional<std::int64_t> idle_seconds_since_activity(int id) const;
+    // scrape-paused-torrents-enabled: scrape paused torrents at most
+    // once per 1800 s. libtorrent auto-scrapes only auto_managed
+    // torrents, and this store clears that flag, so the 15 s sweep
+    // drives it explicitly. `now` is steady_clock so tests can drive
+    // the interval; the sweep passes the real clock.
+    void scrape_paused_torrents(std::chrono::steady_clock::time_point now);
     // Resumes queued torrents inside the active slots (first
     // download-queue-size / seed-queue-size, or all when the queue
     // is disabled) and pauses the rest. Called after every queue
@@ -340,6 +347,8 @@ private:
     std::atomic<bool> sweep_running_{false};
     // Last observed activity (download/upload rate > 0) per id.
     std::map<int, std::chrono::steady_clock::time_point> last_activity_;
+    // Last scrape_paused_torrents() request per id (steady_clock).
+    std::map<int, std::chrono::steady_clock::time_point> last_scrape_request_;
     std::size_t blocklist_count_ = 0;
     std::int64_t blocklist_updated_ = 0;
     std::atomic<int> pending_resumes_{0};

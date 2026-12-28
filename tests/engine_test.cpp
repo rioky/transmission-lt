@@ -103,6 +103,27 @@ void test_random_port_in_range()
     std::cout << "random port in range OK\n";
 }
 
+void test_peer_congestion_algorithm()
+{
+    Settings s;
+    auto gain = [&] {
+        return make_settings_pack(s).get_int(libtorrent::settings_pack::utp_gain_factor);
+    };
+    // No algorithm: libtorrent default (3), set explicitly for cubic.
+    assert(gain() == 3);
+    s.peer_congestion_algorithm = "cubic";
+    assert(gain() == 3);
+    s.peer_congestion_algorithm = "bbr";
+    assert(gain() == 4);
+    s.peer_congestion_algorithm = "htcp";
+    assert(gain() == 4);
+    s.peer_congestion_algorithm = "reno";
+    assert(gain() == 2);
+    s.peer_congestion_algorithm = "unknown";
+    assert(gain() == 3);
+    std::cout << "peer-congestion-algorithm utp_gain_factor OK\n";
+}
+
 void test_message_level_alert_mask()
 {
     Settings s;
@@ -125,6 +146,7 @@ int main()
     test_preallocation();
     test_engine_lifecycle();
     test_random_port_in_range();
+    test_peer_congestion_algorithm();
     test_message_level_alert_mask();
     std::cout << "all engine tests passed\n";
     return 0;

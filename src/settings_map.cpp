@@ -107,6 +107,29 @@ std::string to_lower(std::string_view text)
     return out;
 }
 
+// peer-congestion-algorithm names a TCP congestion algorithm, but
+// libtorrent leaves TCP to the OS; the closest knob is the uTP
+// congestion-window gain. Aggressive algorithms (bbr, htcp) raise it,
+// conservative ones (reno) lower it, cubic keeps the libtorrent
+// default (3). Returns -1 for "" / unknown: leave the default alone.
+int utp_gain_factor_for(std::string const& algorithm)
+{
+    std::string const name = to_lower(algorithm);
+    if (name == "cubic")
+    {
+        return 3;
+    }
+    if (name == "bbr" || name == "htcp" || name == "westwood")
+    {
+        return 4;
+    }
+    if (name == "reno" || name == "newreno")
+    {
+        return 2;
+    }
+    return -1;
+}
+
 int hex_value(char ch)
 {
     if (ch >= '0' && ch <= '9')
@@ -484,6 +507,10 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
     pack.set_bool(libtorrent::settings_pack::enable_incoming_utp, want_utp);
     pack.set_bool(libtorrent::settings_pack::enable_outgoing_tcp, want_tcp);
     pack.set_bool(libtorrent::settings_pack::enable_incoming_tcp, want_tcp);
+    if (int const gain = utp_gain_factor_for(settings.peer_congestion_algorithm); gain > 0)
+    {
+        pack.set_int(libtorrent::settings_pack::utp_gain_factor, gain);
+    }
 
     // --- discovery / port forwarding ------------------------------------
     // port_forwarding_enabled is Transmission's combined UPnP+NAT-PMP.

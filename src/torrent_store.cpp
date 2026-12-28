@@ -58,6 +58,10 @@ std::int64_t now_epoch_seconds()
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+// Defined further down with append_default_trackers(); declared here
+// because set_settings() (above it) re-applies default_trackers.
+std::vector<std::string> default_tracker_urls(Settings const& settings);
+
 int clamp_to_int(std::int64_t value)
 {
     return static_cast<int>(std::clamp<std::int64_t>(
@@ -605,6 +609,25 @@ void TorrentStore::set_settings(Settings const& settings)
         {
             found->set_flags(lt::torrent_flags::disable_pex);
         }
+        // Append default_trackers to existing torrents missing them
+        // (they were applied only at add before). Tier 0: add-time
+        // appends land in the first tier too.
+        for (auto const& url : default_tracker_urls(settings))
+        {
+            bool present = false;
+            for (auto const& entry : found->trackers())
+            {
+                if (entry.url == url)
+                {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present)
+            {
+                found->add_tracker(lt::announce_entry(url));
+            }
+        }
     }
     refresh_queue_activation(); // queue size/enabled may have changed
     refresh_alt_speed(); // alt schedule / limits may have changed
@@ -721,8 +744,56 @@ double effective_idle_limit_minutes(TorrentMeta const& meta, Settings const& set
     }
 }
 
+// scrape-paused-torrents-enabled: libtorrent scrapes paused torrents
+// only while they are auto_managed, and this store clears that flag so
+// the own queue stays authoritative. So scrape explicitly: at most
+// one request per 1800 s (the interval rpc_fields reports as
+// next_scrape_time), paused torrents with trackers only.
+void TorrentStore::scrape_paused_torrents(std::chrono::steady_clock::time_point now)
+{
+    Settings settings;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        settings = settings_;
+    }
+    if (!settings.scrape_paused_torrents_enabled)
+    {
+        return;
+    }
+    for (auto const& meta : this->metas())
+    {
+        auto const found = handle(meta.id);
+        if (!found)
+        {
+            continue;
+        }
+        lt::torrent_status const status = found->status();
+        if (!(status.flags & lt::torrent_flags::paused) || found->trackers().empty())
+        {
+            continue;
+        }
+        bool due = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto const it = last_scrape_request_.find(meta.id);
+            due = it == last_scrape_request_.end()
+                || now - it->second >= std::chrono::seconds{1800};
+            if (due)
+            {
+                last_scrape_request_[meta.id] = now;
+            }
+        }
+        if (due)
+        {
+            // idx -1: scrape the last working tracker.
+            found->scrape_tracker(-1);
+        }
+    }
+}
+
 void TorrentStore::enforce_limits(std::chrono::steady_clock::time_point now)
 {
+    scrape_paused_torrents(now);
     Settings settings;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -851,25 +922,36 @@ std::optional<int> TorrentStore::existing_id_for_hash(libtorrent::sha1_hash cons
     return std::nullopt;
 }
 
-// Appends settings.default_trackers (tiered text) to params.trackers,
-// skipping URLs already present. libtorrent merges params.trackers
-// with the torrent_info trackers (tiers from tracker_tiers when set;
-// here all appended URLs land in the first tier).
-void append_default_trackers(lt::add_torrent_params& params, Settings const& settings)
+// Parses settings.default_trackers (tiered text, blank line between
+// tiers) into plain URLs, dropping blanks and non-URLs.
+std::vector<std::string> default_tracker_urls(Settings const& settings)
 {
+    std::vector<std::string> urls;
     if (settings.default_trackers.empty())
     {
-        return;
+        return urls;
     }
     std::istringstream in(settings.default_trackers);
     std::string line;
     while (std::getline(in, line))
     {
         std::string const url = trim_copy(line);
-        if (url.empty() || url.find("://") == std::string::npos)
+        if (!url.empty() && url.find("://") != std::string::npos)
         {
-            continue;
+            urls.push_back(url);
         }
+    }
+    return urls;
+}
+
+// Appends settings.default_trackers (tiered text) to params.trackers,
+// skipping URLs already present. libtorrent merges params.trackers
+// with the torrent_info trackers (tiers from tracker_tiers when set;
+// here all appended URLs land in the first tier).
+void append_default_trackers(lt::add_torrent_params& params, Settings const& settings)
+{
+    for (auto const& url : default_tracker_urls(settings))
+    {
         if (std::find(params.trackers.begin(), params.trackers.end(), url)
             == params.trackers.end())
         {
