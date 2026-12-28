@@ -1006,12 +1006,10 @@ void TorrentStore::announce_counts_sweep(std::chrono::steady_clock::time_point n
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto const key = std::make_pair(meta.id, url);
-                auto const it = announce_counts_request_.find(key);
-                bool const due = it == announce_counts_request_.end()
-                    || now - it->second >= std::chrono::seconds{1800};
-                if (!due)
+                if (announce_counts_request_.find(key) != announce_counts_request_.end())
                 {
-                    continue;
+                    continue; // probed already this session: keep the
+                              // first value (rpc_fields corrects it).
                 }
                 announce_counts_request_[key] = now;
                 peer_id = announce_probe_peer_id(++announce_probe_counter_);
@@ -1058,6 +1056,11 @@ void TorrentStore::announce_counts_sweep(std::chrono::steady_clock::time_point n
                 {
                     times.announce_leechers = incomplete;
                 }
+                // Baseline for the rpc_fields correction: how many
+                // seeds/peers were connected when the counts were
+                // measured.
+                times.announce_probe_seeds_connected = status.num_seeds;
+                times.announce_probe_peers_connected = status.num_peers;
             }
         }
     }

@@ -936,13 +936,33 @@ nlohmann::json torrent_get_json(
                 // Seeder/leecher counts: prefer the scrape, fall
                 // back to the announce probe (TrackerTimes) for
                 // trackers that report complete/incomplete in the
-                // announce response but have no scrape.
+                // announce response but have no scrape. The probe
+                // runs once per session, so correct its counts by
+                // how the connected set has moved since: seeds or
+                // peers gained/lost locally are assumed to mirror
+                // the swarm.
+                std::int64_t const probe_seeders = (times != nullptr && times->announce_seeders >= 0)
+                    ? (have_status
+                        ? std::max<std::int64_t>(0, times->announce_seeders
+                            + static_cast<std::int64_t>(status.num_seeds)
+                            - times->announce_probe_seeds_connected)
+                        : times->announce_seeders)
+                    : std::int64_t{-1};
+                std::int64_t const probe_leechers = (times != nullptr && times->announce_leechers >= 0)
+                    ? (have_status
+                        ? std::max<std::int64_t>(0, times->announce_leechers
+                            + (static_cast<std::int64_t>(status.num_peers)
+                               - static_cast<std::int64_t>(status.num_seeds))
+                            - (times->announce_probe_peers_connected
+                               - times->announce_probe_seeds_connected))
+                        : times->announce_leechers)
+                    : std::int64_t{-1};
                 std::int64_t const seeders = (live != nullptr && live->scrape_complete >= 0)
                     ? static_cast<std::int64_t>(live->scrape_complete)
-                    : (times != nullptr ? times->announce_seeders : std::int64_t{-1});
+                    : probe_seeders;
                 std::int64_t const leechers = (live != nullptr && live->scrape_incomplete >= 0)
                     ? static_cast<std::int64_t>(live->scrape_incomplete)
-                    : (times != nullptr ? times->announce_leechers : std::int64_t{-1});
+                    : probe_leechers;
                 put_nested(stats, "download_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_downloaded) : std::int64_t{-1});
                 put_nested(stats, "downloader_count", leechers);
                 put_nested(stats, "seeder_count", seeders);

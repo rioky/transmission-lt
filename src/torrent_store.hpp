@@ -154,6 +154,12 @@ struct TrackerTimes
     // hardcodes, and not in a scrape at all (plab.site). -1 = none.
     std::int64_t announce_seeders = -1;
     std::int64_t announce_leechers = -1;
+    // Connected seeds / peers at probe time, so rpc_fields can
+    // correct the probe counts by how the connected set has moved
+    // since (no re-probe needed: one probe per session keeps the
+    // tracker from seeing a new phantom peer every 1800 s).
+    std::int64_t announce_probe_seeds_connected = 0;
+    std::int64_t announce_probe_peers_connected = 0;
 };
 
 // Pure announce aggregation for TrackerTimes (see on_store_alert):
@@ -347,9 +353,12 @@ public:
     // Probe HTTP trackers with an announce of our own (compact=0,
     // fresh peer_id) and record their complete/incomplete counts
     // in TrackerTimes, so tracker_stats can fall back to them when
-    // the tracker has no scrape. At most one probe per (torrent,
-    // tracker) per 1800 s, capped per sweep so the first cycle over
-    // ~1900 torrents does not block the sweep for minutes.
+    // the tracker has no scrape. Once per (torrent, tracker) per
+    // session: re-probing would register a new phantom peer each
+    // time (some trackers only report counts on a first sighting),
+    // and rpc_fields corrects the counts by the connected set
+    // since the probe instead. Capped per sweep so the first cycle
+    // over ~1900 torrents does not block the sweep for minutes.
     void announce_counts_sweep(std::chrono::steady_clock::time_point now);
     // Resumes queued torrents inside the active slots (first
     // download-queue-size / seed-queue-size, or all when the queue
