@@ -24,23 +24,23 @@ Transmission's own engine. Ships a user systemd unit that shares
 ~/.config/transmission-daemon with transmission-daemon.
 
 %prep
-%autosetup -n %{name}
+%autosetup -n %{name}-%{version}
 
 %build
-%cmake -DCMAKE_BUILD_TYPE=Release
+%cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_SKIP_RPATH:BOOL=ON -DBUILD_SHARED_LIBS:BOOL=OFF
 %cmake_build
 
 %install
 # Only the daemon binary: cmake --install would also lay down the
 # FetchContent libtorrent headers/static libs, which the package
 # does not need (libtorrent is linked statically).
-install -Dm755 build/transmission-lt %{buildroot}%{_bindir}/transmission-lt
+install -Dm755 redhat-linux-build/transmission-lt %{buildroot}%{_bindir}/transmission-lt
 install -Dm644 packaging/arch/transmission-lt.service \
-    %{buildroot}%{_unitdir}/user/transmission-lt.service
+    %{buildroot}%{_prefix}/lib/systemd/user/transmission-lt.service
 
 %files
 %{_bindir}/transmission-lt
-%{_unitdir}/user/transmission-lt.service
+%{_prefix}/lib/systemd/user/transmission-lt.service
 %doc README.md
 
 %changelog
