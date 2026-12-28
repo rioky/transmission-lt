@@ -137,6 +137,12 @@ struct TrackerTimes
     // "" = no outcome yet. announce_infohash's live message is
     // per-socket and may be a skipped-socket error after a success.
     std::string announce_result;
+    // Error from a socket in the current announce round that has
+    // not been superseded by a reply yet; flushed into
+    // announce_last / announce_succeeded / announce_result when the
+    // next announce round starts, cleared by a tracker_reply_alert.
+    std::string announce_pending_result;
+    std::int64_t announce_pending_time = 0;
     bool scrape_succeeded = false;
     bool announce_timed_out = false;
     bool scrape_timed_out = false;

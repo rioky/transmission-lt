@@ -3099,6 +3099,17 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
     if (auto const* a = lt::alert_cast<lt::tracker_announce_alert>(alert))
     {
         record(a, [](TrackerTimes& t) {
+            // A new round starting means the previous round's sockets
+            // have all finished: flush a pending error that no reply
+            // superseded, so it becomes the round's outcome.
+            if (!t.announce_pending_result.empty())
+            {
+                t.announce_last = t.announce_pending_time;
+                t.announce_succeeded = false;
+                t.announce_result = t.announce_pending_result;
+                t.announce_pending_result.clear();
+                t.announce_pending_time = 0;
+            }
             t.announce_start = now_epoch_seconds();
             t.announce_last = t.announce_start;
         });
@@ -3110,6 +3121,8 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
             t.announce_succeeded = true;
             t.announce_result = "Success";
             t.announce_peer_count = peers;
+            t.announce_pending_result.clear();
+            t.announce_pending_time = 0;
         });
     }
     else if (auto const* a = lt::alert_cast<lt::tracker_error_alert>(alert))
@@ -3126,6 +3139,12 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         // tracker_reply_alert (recorded unconditionally above, since
         // a reply only comes from a socket that connected) may
         // already have set "Success" from another socket.
+        // libtorrent announces from every listen socket, so errors
+        // are aggregated per round as a pending error instead of
+        // overwriting the outcome directly: a reply supersedes the
+        // pending error, and the next announce round flushes it if
+        // no reply arrived (e.g. a global-IPv6 socket's "Network is
+        // unreachable" must not win over an IPv4 socket's reply).
         if (a->error != lt::errors::announce_skipped
             && !is_local_only_address(a->local_endpoint.address()))
         {
@@ -3133,11 +3152,10 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
             std::string result = (reason != nullptr && reason[0] != '\0')
                 ? std::string(reason) : a->error.message();
             record(a, [result](TrackerTimes& t) {
-                t.announce_last = now_epoch_seconds();
-                t.announce_succeeded = false;
                 if (!result.empty())
                 {
-                    t.announce_result = result;
+                    t.announce_pending_result = result;
+                    t.announce_pending_time = now_epoch_seconds();
                 }
             });
         }

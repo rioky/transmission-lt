@@ -266,6 +266,8 @@ Live state from `handle::trackers()` (`announce_entry`); `last_*`
 times/counts from the alert-log `TrackerTimes`, including
 `announce_last_result` (`TrackerTimes::announce_result`: `"Success"`
 on `tracker_reply_alert`, else the `tracker_error_alert` text;
+per-socket errors are aggregated until the next reply / announce
+round, so a later noisy socket does not overwrite a success;
 `errors::announce_skipped` per-socket skips and `tracker_error_alert`s
 from local-only sockets (loopback, link-local, 172.16.0.0/12) keep
 the previous result, with a live-entry fallback mapping the skipping
