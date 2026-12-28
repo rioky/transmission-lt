@@ -581,7 +581,9 @@ void HttpServer::accept_loop(Socket listen_socket, Handler handler)
 {
     while (running_.load())
     {
-        Socket const client = ::accept(listen_socket, nullptr, nullptr);
+        sockaddr_storage peer{};
+        socklen_t peer_len = sizeof(peer);
+        Socket const client = ::accept(listen_socket, reinterpret_cast<sockaddr*>(&peer), &peer_len);
         if (client == kInvalidSocket)
         {
             if (!running_.load())
@@ -596,10 +598,28 @@ void HttpServer::accept_loop(Socket listen_socket, Handler handler)
 #endif
             continue;
         }
+        std::string remote_address;
+        char address_text[INET6_ADDRSTRLEN]{};
+        void const* address_bytes = nullptr;
+        if (peer.ss_family == AF_INET)
+        {
+            address_bytes = &reinterpret_cast<sockaddr_in const&>(peer).sin_addr;
+        }
+        else if (peer.ss_family == AF_INET6)
+        {
+            address_bytes = &reinterpret_cast<sockaddr_in6 const&>(peer).sin6_addr;
+        }
+        if (address_bytes != nullptr
+            && ::inet_ntop(peer.ss_family, address_bytes, address_text, sizeof(address_text)) != nullptr)
+        {
+            remote_address = address_text;
+        }
         try
         {
             std::lock_guard<std::mutex> lock(workers_mutex_);
-            workers_.emplace_back([this, client, handler] { handle_connection(client, handler); });
+            workers_.emplace_back([this, client, handler, remote_address] {
+                handle_connection(client, handler, remote_address);
+            });
         }
         catch (...)
         {
@@ -608,7 +628,7 @@ void HttpServer::accept_loop(Socket listen_socket, Handler handler)
     }
 }
 
-void HttpServer::handle_connection(Socket client, Handler handler)
+void HttpServer::handle_connection(Socket client, Handler handler, std::string const& remote_address)
 {
     try
     {
@@ -625,6 +645,7 @@ void HttpServer::handle_connection(Socket client, Handler handler)
         else
         {
             HttpRequest request;
+            request.remote_address = remote_address;
             if (!parse_request_headers(header_text, request))
             {
                 send_response(client, HttpResponse::json(nlohmann::json{{"result", "Bad Request"}}, 400));

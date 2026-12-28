@@ -21,9 +21,12 @@
 // compared as-is: this build stores it plain in settings.json, not
 // as Transmission's salted hash.
 
+#include <chrono>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -91,4 +94,14 @@ private:
     std::unique_ptr<HttpServer> server_;
     std::string session_id_;
     std::function<void()> on_close_;
+
+    // Anti-brute-force: consecutive failed logins and the pause
+    // window per remote address.
+    struct AuthState
+    {
+        int failures = 0;
+        std::chrono::steady_clock::time_point paused_until{};
+    };
+    std::mutex auth_mutex_;
+    std::map<std::string, AuthState> auth_by_address_;
 };

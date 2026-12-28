@@ -70,13 +70,18 @@ struct RawResponse
     std::string body;
 };
 
-RawResponse http_post(int port, std::string const& session_id, nlohmann::json const& payload)
+RawResponse http_post(int port, std::string const& session_id, nlohmann::json const& payload,
+                      std::string const& authorization = "")
 {
     std::string body = payload.dump();
     std::string request = "POST /transmission/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\n";
     if (!session_id.empty())
     {
         request += "X-Transmission-Session-Id: " + session_id + "\r\n";
+    }
+    if (!authorization.empty())
+    {
+        request += "Authorization: " + authorization + "\r\n";
     }
     request += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size())
                + "\r\nConnection: close\r\n\r\n" + body;
@@ -1385,6 +1390,81 @@ void test_m9()
     std::cout << "m9 OK\n";
 }
 
+void test_m16()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m16-cfg";
+    auto const resume_dir = std::filesystem::temp_directory_path() / "transmission-lt-m16-resume";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m16-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(resume_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    settings.rpc_host_whitelist_enabled = true;
+    settings.rpc_host_whitelist = "10.0.0.0/8\n192.168.1.1";
+    settings.rpc_authentication_required = true;
+    settings.rpc_username = "user";
+    settings.rpc_password = "secret";
+    settings.anti_brute_force_enabled = true;
+    settings.anti_brute_force_threshold = 2;
+    Engine engine(settings);
+    TorrentStore store(engine, settings, resume_dir);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+
+    // Loopback is outside the whitelist: rejected before the 409.
+    auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+    assert(resp.status == 403);
+    // Allow loopback via CIDR: the handshake runs again.
+    settings.rpc_host_whitelist = "127.0.0.0/8\n::1";
+    resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+    assert(resp.status == 409);
+    std::string const session_id = resp.headers.at("x-transmission-session-id");
+
+    auto const basic = [](std::string const& user_pass) {
+        return "Basic " + encode_base64(user_pass);
+    };
+    // Two wrong passwords engage the pause; correct credentials are
+    // still rejected while paused.
+    for (int i = 0; i < 2; ++i)
+    {
+        resp = http_post(port, session_id, {{"method", "session-get"}, {"arguments", nlohmann::json::object()}},
+                         basic("user:wrong"));
+        assert(resp.status == 401);
+    }
+    resp = http_post(port, session_id, {{"method", "session-get"}, {"arguments", nlohmann::json::object()}},
+                     basic("user:secret"));
+    assert(resp.status == 401);
+
+    // torrent-add by http:// URL.
+    auto const metainfo = make_two_file_metainfo();
+    OneShotServer file_server = start_blocklist_server(
+        std::string(metainfo.data(), metainfo.size()), false, {});
+    settings.anti_brute_force_enabled = false;
+    settings.rpc_host_whitelist = "";
+    resp = http_post(port, session_id,
+                     {{"method", "torrent-add"},
+                      {"arguments", {{"filename", "http://127.0.0.1:" + std::to_string(file_server.port)
+                                          + "/file.torrent"},
+                                     {"paused", true}}}},
+                     basic("user:secret"));
+    assert(resp.status == 200);
+    auto const added = nlohmann::json::parse(resp.body)["arguments"];
+    assert(added["torrent-added"].is_object());
+    assert(added["torrent-added"]["name"] == "m3-source");
+
+    server.stop();
+    engine.stop();
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(resume_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m16 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -1410,6 +1490,7 @@ int main()
     test_m7();
     test_m8();
     test_m9();
+    test_m16();
 #if defined(_WIN32)
     WSACleanup();
 #endif

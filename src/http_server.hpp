@@ -31,6 +31,9 @@ struct HttpRequest
     std::string path; // path without query string
     std::map<std::string, std::string> headers; // keys lower-cased
     std::string body;
+    // Dotted IPv4 / IPv6 address of the peer, "" when unknown
+    // (e.g. requests built by hand in tests).
+    std::string remote_address;
 };
 
 struct HttpResponse
@@ -82,7 +85,7 @@ private:
 #endif
 
     void accept_loop(Socket listen_socket, Handler handler);
-    void handle_connection(Socket client, Handler handler);
+    void handle_connection(Socket client, Handler handler, std::string const& remote_address);
 
     int port_;
     std::string bind_address_;

@@ -59,6 +59,11 @@ second one reads the same `resume/` and continues without re-checking.
   (`packaging/arch/`): shared `~/.config/transmission-daemon` config
   dir, `Conflicts=transmission-daemon.service` so both daemons never
   run at once. Releases are tagged (`v0.1.4` is current).
+- **RPC details (M16).** `rpc-host-whitelist` (exact addresses, CIDR
+  ranges, `*`) and `anti-brute-force` (pause after N failed logins)
+  are enforced per remote address; `torrent-add` fetches `http://` /
+  `https://` `.torrent` files, and `peer-port` changes apply live via
+  `session::apply_settings()`.
 
 ## TODO / known approximations
 
@@ -67,10 +72,7 @@ second one reads the same `resume/` and continues without re-checking.
   macOS.
 - **Small RPC gaps.** `recently-active` returns all torrents (no
   removed list yet); `port-test` probes 8.8.8.8:53 instead of a real
-  NAT echo; `rpc-host-whitelist` / `anti-brute-force` are stored but
-  not yet enforced; `peer-port` from `session-set` needs a restart.
-  `torrent-add` `filename` takes a local file or a magnet, not an
-  `http://` URL.
+  NAT echo.
 - **Approximate fields** where libtorrent has no direct equivalent:
   `metadata_percent_complete` is binary (0.0/1.0 for magnets),
   `error`/`error_string`, `eta_idle`, some `peers_from` sources and

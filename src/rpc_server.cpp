@@ -1,12 +1,14 @@
 #include "rpc_server.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <limits>
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 #include <utility>
 
@@ -163,6 +165,109 @@ std::vector<std::pair<int, nlohmann::json>> get_index_map_arg(
         }
     }
     return out;
+}
+
+// --- Host whitelist ------------------------------------------------------
+
+// Parses an IPv4 or IPv6 address into `out` (4 or 16 bytes used,
+// family returned via `family`). False on bad input.
+bool parse_ip(std::string_view text, std::array<unsigned char, 16>& out, int& family)
+{
+    std::string const copy(text);
+    if (::inet_pton(AF_INET, copy.c_str(), out.data()) == 1)
+    {
+        family = AF_INET;
+        return true;
+    }
+    if (::inet_pton(AF_INET6, copy.c_str(), out.data()) == 1)
+    {
+        family = AF_INET6;
+        return true;
+    }
+    return false;
+}
+
+// `whitelist` is one entry per line: "*", an exact address, or a CIDR
+// range ("192.168.1.0/24", "2001:db8::/32"). Blank lines are ignored.
+bool host_in_whitelist(std::string const& address, std::string const& whitelist)
+{
+    std::array<unsigned char, 16> addr{};
+    int family = 0;
+    if (!parse_ip(address, addr, family))
+    {
+        return false;
+    }
+    std::istringstream lines(whitelist);
+    for (std::string line; std::getline(lines, line);)
+    {
+        std::string_view entry(line);
+        while (!entry.empty() && (entry.front() == ' ' || entry.front() == '\t'))
+        {
+            entry.remove_prefix(1);
+        }
+        while (!entry.empty() && (entry.back() == ' ' || entry.back() == '\t' || entry.back() == '\r'))
+        {
+            entry.remove_suffix(1);
+        }
+        if (entry.empty())
+        {
+            continue;
+        }
+        if (entry == "*")
+        {
+            return true;
+        }
+        std::array<unsigned char, 16> network{};
+        int network_family = 0;
+        int prefix = -1;
+        if (auto const slash = entry.find('/'); slash != std::string_view::npos)
+        {
+            if (!parse_ip(entry.substr(0, slash), network, network_family))
+            {
+                continue;
+            }
+            try
+            {
+                prefix = std::stoi(std::string(entry.substr(slash + 1)));
+            }
+            catch (...)
+            {
+                continue;
+            }
+        }
+        else if (!parse_ip(entry, network, network_family))
+        {
+            continue;
+        }
+        if (network_family != family)
+        {
+            continue;
+        }
+        std::size_t const byte_count = family == AF_INET ? 4 : 16;
+        if (prefix < 0)
+        {
+            prefix = static_cast<int>(byte_count) * 8;
+        }
+        if (prefix < 0 || prefix > static_cast<int>(byte_count) * 8)
+        {
+            continue;
+        }
+        bool match = true;
+        for (int bit = 0; bit < prefix; ++bit)
+        {
+            if (((addr[static_cast<std::size_t>(bit) / 8] >> (7 - (bit % 8))) & 1u)
+                != ((network[static_cast<std::size_t>(bit) / 8] >> (7 - (bit % 8))) & 1u))
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // --- Settings mutation helpers (session-set) -------------------------------
@@ -746,6 +851,19 @@ HttpResponse RpcServer::handle(HttpRequest const& req)
         return response;
     }
 
+    // Host whitelist: one entry per line (address, CIDR, or "*").
+    // An empty whitelist disables the check; unknown peer addresses
+    // (hand-built test requests) pass through.
+    if (settings_.rpc_host_whitelist_enabled && !settings_.rpc_host_whitelist.empty()
+        && !req.remote_address.empty()
+        && !host_in_whitelist(req.remote_address, settings_.rpc_host_whitelist))
+    {
+        HttpResponse response;
+        response.status = 403;
+        response.body = "";
+        return response;
+    }
+
     // Session-id handshake: clients retry with the issued id.
     if (get_header(req, "x-transmission-session-id") != session_id_)
     {
@@ -762,6 +880,22 @@ HttpResponse RpcServer::handle(HttpRequest const& req)
     // (40 chars); a shorter stored value is compared verbatim.
     if (settings_.rpc_authentication_required && !settings_.rpc_username.empty())
     {
+        // Anti-brute-force: after `anti-brute-force-threshold`
+        // consecutive failures the address pauses for 10 seconds.
+        auto const now = std::chrono::steady_clock::now();
+        if (settings_.anti_brute_force_enabled && settings_.anti_brute_force_threshold > 0)
+        {
+            std::lock_guard<std::mutex> lock(auth_mutex_);
+            if (auto const it = auth_by_address_.find(req.remote_address);
+                it != auth_by_address_.end() && it->second.paused_until > now)
+            {
+                HttpResponse response;
+                response.status = 401;
+                response.headers["WWW-Authenticate"] = "Basic realm=\"transmission\"";
+                response.body = "";
+                return response;
+            }
+        }
         bool ok = false;
         if (auto const auth = get_header(req, "authorization"); auth.has_value()
             && auth->size() > 6 && lowercased(auth->substr(0, 6)) == "basic ")
@@ -786,6 +920,21 @@ HttpResponse RpcServer::handle(HttpRequest const& req)
                     password_ok = lowercased(digest) == lowercased(settings_.rpc_password);
                 }
                 ok = credentials.substr(0, colon) == settings_.rpc_username && password_ok;
+            }
+        }
+        if (settings_.anti_brute_force_enabled && settings_.anti_brute_force_threshold > 0)
+        {
+            std::lock_guard<std::mutex> lock(auth_mutex_);
+            AuthState& state = auth_by_address_[req.remote_address];
+            if (ok)
+            {
+                state.failures = 0;
+                state.paused_until = {};
+            }
+            else if (++state.failures >= static_cast<int>(settings_.anti_brute_force_threshold))
+            {
+                state.failures = 0;
+                state.paused_until = now + std::chrono::seconds{10};
             }
         }
         if (!ok)
@@ -1043,6 +1192,18 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
                  filename.has_value() && std::filesystem::is_regular_file(*filename))
         {
             outcome = store_.add_file(std::filesystem::path(*filename), paused, download_dir);
+        }
+        else if (auto const filename = get_string_arg(arguments, "filename");
+                 filename.has_value()
+                 && (filename->rfind("http://", 0) == 0 || filename->rfind("https://", 0) == 0))
+        {
+            // Fetch the .torrent over HTTP(S) first (fetch_url handles
+            // TLS, SNI and peer verification), then add the bytes.
+            if (auto const body = store_.fetch_url(*filename); body.has_value() && !body->empty())
+            {
+                outcome = store_.add_metainfo(
+                    std::vector<char>(body->begin(), body->end()), paused, download_dir);
+            }
         }
         else
         {
