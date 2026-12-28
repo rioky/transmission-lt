@@ -1,0 +1,21 @@
+Source: transmission-lt
+Section: net
+Priority: optional
+Maintainer: Reki <reki@nekolayer.net>
+Build-Depends: debhelper-compat (= 13),
+               cmake,
+               g++,
+               libssl-dev
+Standards-Version: 4.7.0
+Homepage: https://git.rioky.net/Reki/transmission-lt
+Rules-Requires-Root: no
+
+Package: transmission-lt
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends},
+         ${misc:Depends}
+Description: Transmission-compatible RPC daemon on libtorrent-rasterbar
+ A drop-in Transmission daemon: same JSON-RPC, same settings.json,
+ same resume/torrents layout, but built on libtorrent-rasterbar
+ instead of Transmission's own engine. Ships a user systemd unit
+ that shares ~/.config/transmission-daemon with transmission-daemon.

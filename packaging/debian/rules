@@ -1,0 +1,32 @@
+#!/usr/bin/make -f
+# Build transmission-lt from the module root. CMake fetches
+# libtorrent/Boost/nlohmann-json via FetchContent; a system OpenSSL
+# is used when present (libssl-dev), otherwise the MinGW-only
+# ExternalProject path is skipped and libtorrent falls back to its
+# internal SHA1 (no HTTPS).
+export DEB_HOST_ARCH ?= $(shell dpkg-architecture -qDEB_HOST_ARCH)
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX=/usr
+
+override_dh_auto_build:
+	cmake --build build --parallel
+
+override_dh_auto_install:
+	cmake --install build --prefix debian/transmission-lt/usr
+	install -Dm644 packaging/arch/transmission-lt.service \
+		debian/transmission-lt/usr/lib/systemd/user/transmission-lt.service
+	install -Dm644 README.md \
+		debian/transmission-lt/usr/share/doc/transmission-lt/README.md
+
+override_dh_auto_clean:
+	rm -rf build
+	dh_auto_clean
+
+override_dh_installdocs:
+	# README.md is installed by override_dh_auto_install.
+	true

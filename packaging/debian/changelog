@@ -1,0 +1,7 @@
+transmission-lt (0.1.6-1) unstable; urgency=medium
+
+  * Initial release: Transmission-compatible RPC daemon on
+    libtorrent-rasterbar, with a user systemd unit sharing
+    ~/.config/transmission-daemon.
+
+ -- Reki <reki@nekolayer.net>  Mon, 28 Dec 2026 00:00:00 +0000

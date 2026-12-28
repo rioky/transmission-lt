@@ -1810,9 +1810,9 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             };
             if (auto const* value = arg_find(arguments, "seed-ratio-limit"); value != nullptr && value->is_number())
             {
-                int const mode = get_int_arg(arguments, "seed-ratio-mode")
-                    .transform(to_internal_mode)
-                    .value_or(prior_meta ? prior_meta->seed_ratio_mode : 0);
+                auto const mode_arg = get_int_arg(arguments, "seed-ratio-mode");
+                int const mode = mode_arg.has_value() ? to_internal_mode(*mode_arg)
+                                                      : (prior_meta ? prior_meta->seed_ratio_mode : 0);
                 store_.set_seed_ratio(id, value->get<double>(), mode);
             }
             else if (auto const mode = get_int_arg(arguments, "seed-ratio-mode"); mode.has_value())
@@ -1822,9 +1822,9 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             }
             if (auto const limit = get_int_arg(arguments, "seed-idle-limit"); limit.has_value())
             {
-                int const mode = get_int_arg(arguments, "seed-idle-mode")
-                    .transform(to_internal_mode)
-                    .value_or(prior_meta ? prior_meta->seed_idle_mode : 0);
+                auto const mode_arg = get_int_arg(arguments, "seed-idle-mode");
+                int const mode = mode_arg.has_value() ? to_internal_mode(*mode_arg)
+                                                      : (prior_meta ? prior_meta->seed_idle_mode : 0);
                 store_.set_seed_idle(id, *limit, mode);
             }
             else if (auto const mode = get_int_arg(arguments, "seed-idle-mode"); mode.has_value())

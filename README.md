@@ -58,10 +58,11 @@ second one reads the same `resume/` and continues without re-checking.
   (Windows), loopback-only tests, plus a live round-trip on a real
   config: lt → upstream and upstream → lt, 1816 torrents, 227
   complete, 0 percent mismatches either way.
-- **Packaging.** Arch `PKGBUILD` + user systemd service
-  (`packaging/arch/`): shared `~/.config/transmission-daemon` config
-  dir, `Conflicts=transmission-daemon.service` so both daemons never
-  run at once. Releases are tagged (`v0.1.5` is current).
+- **Packaging.** Arch `PKGBUILD`, Debian, RPM and a Windows Inno
+  Setup installer (`packaging/`, `setup/windows/`): shared
+  `~/.config/transmission-daemon` config dir on Linux,
+  `Conflicts=transmission-daemon.service` so both daemons never run at
+  once. Releases are tagged (`v0.1.6` is current).
 - **RPC details (M16).** `rpc-host-whitelist` (exact addresses, CIDR
   ranges, `*`) and `anti-brute-force` (pause after N failed logins)
   are enforced per remote address; `torrent-add` fetches `http://` /
