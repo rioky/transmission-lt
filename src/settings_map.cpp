@@ -6,9 +6,11 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <ctime>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -326,10 +328,83 @@ std::string format_endpoint(std::string const& address, int port)
     return address + ":" + std::to_string(port);
 }
 
+// Alt-speed schedule, mirroring TorrentStore::alt_schedule_active:
+// true when `now` (local time) is inside alt_speed_time_begin..end
+// (wrapping past midnight) on a day allowed by
+// alt_speed_time_day ("all", "weekdays", "weekends", or a
+// comma-separated list of weekday names / 3-letter prefixes).
+// False when the schedule is disabled.
+bool alt_schedule_active(Settings const& settings, std::time_t now)
+{
+    if (!settings.alt_speed_time_enabled)
+    {
+        return false;
+    }
+    std::tm broken{};
+#if defined(_WIN32)
+    localtime_s(&broken, &now);
+#else
+    localtime_r(&now, &broken);
+#endif
+    std::int64_t const minutes = static_cast<std::int64_t>(broken.tm_hour) * 60 + broken.tm_min;
+    bool const in_window = settings.alt_speed_time_begin <= settings.alt_speed_time_end
+        ? (minutes >= settings.alt_speed_time_begin && minutes < settings.alt_speed_time_end)
+        : (minutes >= settings.alt_speed_time_begin || minutes < settings.alt_speed_time_end);
+    if (!in_window)
+    {
+        return false;
+    }
+    std::string day = settings.alt_speed_time_day;
+    std::transform(day.begin(), day.end(), day.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (day == "all" || day.empty())
+    {
+        return true;
+    }
+    if (day == "weekdays")
+    {
+        return broken.tm_wday >= 1 && broken.tm_wday <= 5;
+    }
+    if (day == "weekends")
+    {
+        return broken.tm_wday == 0 || broken.tm_wday == 6;
+    }
+    static constexpr char const* kDays[] = {
+        "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    };
+    std::istringstream in(day);
+    std::string token;
+    while (std::getline(in, token, ','))
+    {
+        token.erase(token.begin(), std::find_if(token.begin(), token.end(),
+                                                [](unsigned char c) { return !std::isspace(c); }));
+        token.erase(std::find_if(token.rbegin(), token.rend(),
+                                 [](unsigned char c) { return !std::isspace(c); }).base(),
+                    token.end());
+        if (token.size() < 3)
+        {
+            continue;
+        }
+        for (int wday = 0; wday < 7; ++wday)
+        {
+            std::string_view const full = kDays[wday];
+            if (broken.tm_wday == wday && token == std::string(full.substr(0, token.size())))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::string build_listen_interfaces(const Settings& settings)
 {
+    // 0 (OS-chosen) while peer_port_random_on_start is still set.
+    // Engine picks a port from the random range first and clears
+    // the flag for the pack build, keeping the picked port in
+    // peer_port, so a picked port reaches here via peer_port.
     int const port = settings.peer_port_random_on_start ? 0 : static_cast<int>(settings.peer_port);
     // An empty bind address means "all interfaces" for that family.
     auto const ipv4 = settings.bind_address_ipv4.empty() ? std::string("0.0.0.0") : settings.bind_address_ipv4;
@@ -344,9 +419,17 @@ bool should_allocate_all_files(const Settings& settings)
 
 void apply_alt_speed(libtorrent::settings_pack& pack, const Settings& settings)
 {
+    // Schedule first: when alt_speed_time_enabled, the schedule
+    // (not the manual alt_speed_enabled toggle) decides, exactly as
+    // in TorrentStore::refresh_alt_speed. Using only the toggle here
+    // reset a scheduled alt window to the normal limits on every
+    // session-set, because Engine::apply_settings() rebuilds the pack.
+    bool const alt_on = settings.alt_speed_time_enabled
+        ? alt_schedule_active(settings, std::time(nullptr))
+        : settings.alt_speed_enabled;
     int upload_bps = 0;
     int download_bps = 0;
-    if (settings.alt_speed_enabled)
+    if (alt_on)
     {
         upload_bps = kibs_to_bps(settings.alt_speed_up);
         download_bps = kibs_to_bps(settings.alt_speed_down);
@@ -363,7 +446,9 @@ void apply_alt_speed(libtorrent::settings_pack& pack, const Settings& settings)
 void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& settings)
 {
     // --- listen / bind -------------------------------------------------
-    // peer_port (or 0 for an OS-chosen port when random on start) and
+    // peer_port (or 0 for an OS-chosen port when random on start and
+    // no port has been picked yet -- Engine clears the random flag
+    // after picking, so the picked peer_port is used instead) and
     // bind_address_ipv4/ipv6, per family. listen_interfaces takes
     // effect when the pack is applied; changing it on a live session
     // re-opens the sockets.
@@ -419,14 +504,14 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
 
     // --- encryption --------------------------------------------------------
     // required: encrypted only. preferred: encrypted first, plain
-    // fallback. tolerated: plain outgoing, encrypted incoming
-    // accepted. Unknown spellings fall back to "preferred".
+    // fallback. tolerated / allowed: plain outgoing, encrypted
+    // incoming accepted. Unknown spellings fall back to "preferred".
     if (settings.encryption == "required")
     {
         pack.set_int(libtorrent::settings_pack::out_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_forced));
         pack.set_int(libtorrent::settings_pack::in_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_forced));
     }
-    else if (settings.encryption == "tolerated")
+    else if (settings.encryption == "tolerated" || settings.encryption == "allowed")
     {
         pack.set_int(libtorrent::settings_pack::out_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_disabled));
         pack.set_int(libtorrent::settings_pack::in_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_enabled));

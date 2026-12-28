@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -495,7 +496,14 @@ TorrentStore::TorrentStore(Engine& engine, Settings const& settings,
     }
     load_stats();
     load_groups();
-    alt_active_ = settings_.alt_speed_enabled; // pack applied it already
+    // The initial pack (make_settings_pack via Engine) already
+    // applied the effective limits, so record the schedule-aware
+    // state it used -- not just the manual toggle -- or the first
+    // refresh_alt_speed() would see a spurious state change and
+    // flip a scheduled alt window back to the normal limits.
+    alt_active_ = settings_.alt_speed_time_enabled
+        ? alt_schedule_active(settings_, std::time(nullptr))
+        : settings_.alt_speed_enabled;
     engine_.set_alert_handler([this](libtorrent::alert const* alert) {
         on_store_alert(alert);
     });
@@ -718,7 +726,18 @@ void TorrentStore::enforce_limits(std::chrono::steady_clock::time_point now)
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     auto it = last_activity_.find(meta.id);
-                    last = it != last_activity_.end() ? it->second : now;
+                    if (it != last_activity_.end())
+                    {
+                        last = it->second;
+                    }
+                    else
+                    {
+                        // Seed the baseline, like the stalled branch
+                        // below: without storing it, every sweep would
+                        // see last == now and the idle limit never hit.
+                        last_activity_[meta.id] = now;
+                        last = now;
+                    }
                 }
                 if (std::chrono::duration_cast<std::chrono::seconds>(now - last).count()
                     >= static_cast<std::int64_t>(idle_minutes * 60.0))
@@ -930,6 +949,13 @@ AddOutcome TorrentStore::add_metainfo(std::vector<char> const& metainfo, bool pa
             enqueue_locked(id, seed_queue);
         }
     }
+    if (!paused)
+    {
+        // Apply queue limits immediately, like start() does: an add
+        // past the active slot must pause right away, not wait for
+        // the next start/pause/remove/sweep.
+        refresh_queue_activation();
+    }
     // Fresh add only (a duplicate race returned above, so an existing
     // torrent's priority/deadlines are not clobbered): no
     // add_torrent_params field carries these, so apply the defaults
@@ -1023,6 +1049,12 @@ AddOutcome TorrentStore::add_magnet(std::string const& magnet_uri, bool paused,
         {
             enqueue_locked(id, seed_queue);
         }
+    }
+    if (!paused)
+    {
+        // Apply queue limits immediately, like start() does (see
+        // add_metainfo()).
+        refresh_queue_activation();
     }
     // As in add_metainfo(): fresh add only, apply the defaults on
     // the returned handle. A magnet has no torrent_file() yet, so
@@ -2012,6 +2044,17 @@ std::vector<int>* find_queue(std::vector<int>& download, std::vector<int>& seed,
     }
     return nullptr;
 }
+
+// Finds id in one queue only; returns the queue vector and index,
+// or nullptr. Caller holds the store lock (queues are members).
+std::vector<int>* find_in_queue(std::vector<int>& queue, int id, std::size_t& index)
+{
+    for (std::size_t i = 0; i < queue.size(); ++i)
+    {
+        if (queue[i] == id) { index = i; return &queue; }
+    }
+    return nullptr;
+}
 } // namespace
 
 void TorrentStore::queue_move_to(int id, int position)
@@ -2039,17 +2082,22 @@ void TorrentStore::queue_move_top(std::vector<int> const& ids)
     // Process in reverse so a multi-id top keeps the input order.
     for (auto it = ids.rbegin(); it != ids.rend(); ++it)
     {
+        int const id = *it;
+        // Pick the queue by seeding state; only torrents already in
+        // a queue are moved (no entry invented for paused / unqueued
+        // torrents, like queue_move_to). The other queue is a
+        // fallback for a torrent not yet transferred by enforce_limits.
+        auto const found = handle(id);
+        bool const seed_queue = found && handle_is_seeding(*found);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (metas_.find(*it) == metas_.end()) continue;
+        if (metas_.find(id) == metas_.end()) continue;
         std::size_t index = 0;
-        auto* queue = find_queue(download_queue_, seed_queue_, *it, index);
+        auto* queue = find_in_queue(seed_queue ? seed_queue_ : download_queue_, id, index);
         if (!queue)
         {
-            download_queue_.push_back(*it);
-            queue = &download_queue_;
-            index = download_queue_.size() - 1;
+            queue = find_in_queue(seed_queue ? download_queue_ : seed_queue_, id, index);
         }
-        if (index == 0) continue;
+        if (!queue || index == 0) continue;
         auto const value = queue->at(index);
         queue->erase(queue->begin() + static_cast<std::ptrdiff_t>(index));
         queue->insert(queue->begin(), value);
@@ -2061,16 +2109,17 @@ void TorrentStore::queue_move_up(std::vector<int> const& ids)
 {
     for (int id : ids)
     {
+        auto const found = handle(id);
+        bool const seed_queue = found && handle_is_seeding(*found);
         std::lock_guard<std::mutex> lock(mutex_);
         if (metas_.find(id) == metas_.end()) continue;
         std::size_t index = 0;
-        auto* queue = find_queue(download_queue_, seed_queue_, id, index);
+        auto* queue = find_in_queue(seed_queue ? seed_queue_ : download_queue_, id, index);
         if (!queue)
         {
-            download_queue_.push_back(id);
-            continue;
+            queue = find_in_queue(seed_queue ? download_queue_ : seed_queue_, id, index);
         }
-        if (index == 0) continue;
+        if (!queue || index == 0) continue;
         std::swap((*queue)[index], (*queue)[index - 1]);
     }
     refresh_queue_activation();
@@ -2080,16 +2129,17 @@ void TorrentStore::queue_move_down(std::vector<int> const& ids)
 {
     for (int id : ids)
     {
+        auto const found = handle(id);
+        bool const seed_queue = found && handle_is_seeding(*found);
         std::lock_guard<std::mutex> lock(mutex_);
         if (metas_.find(id) == metas_.end()) continue;
         std::size_t index = 0;
-        auto* queue = find_queue(download_queue_, seed_queue_, id, index);
+        auto* queue = find_in_queue(seed_queue ? seed_queue_ : download_queue_, id, index);
         if (!queue)
         {
-            download_queue_.push_back(id);
-            continue;
+            queue = find_in_queue(seed_queue ? download_queue_ : seed_queue_, id, index);
         }
-        if (index + 1 >= queue->size()) continue;
+        if (!queue || index + 1 >= queue->size()) continue;
         std::swap((*queue)[index], (*queue)[index + 1]);
     }
     refresh_queue_activation();
@@ -2099,16 +2149,17 @@ void TorrentStore::queue_move_bottom(std::vector<int> const& ids)
 {
     for (int id : ids)
     {
+        auto const found = handle(id);
+        bool const seed_queue = found && handle_is_seeding(*found);
         std::lock_guard<std::mutex> lock(mutex_);
         if (metas_.find(id) == metas_.end()) continue;
         std::size_t index = 0;
-        auto* queue = find_queue(download_queue_, seed_queue_, id, index);
+        auto* queue = find_in_queue(seed_queue ? seed_queue_ : download_queue_, id, index);
         if (!queue)
         {
-            download_queue_.push_back(id);
-            continue;
+            queue = find_in_queue(seed_queue ? download_queue_ : seed_queue_, id, index);
         }
-        if (index + 1 >= queue->size()) continue;
+        if (!queue || index + 1 >= queue->size()) continue;
         auto const value = queue->at(index);
         queue->erase(queue->begin() + static_cast<std::ptrdiff_t>(index));
         queue->push_back(value);
@@ -2467,10 +2518,13 @@ void TorrentStore::refresh_alt_speed()
             alt_on = alt_schedule_active(settings, std::time(nullptr));
         }
     }
-    if (alt_on == alt_active_)
-    {
-        return;
-    }
+    // Always (re)apply, even when the on/off state is unchanged: a
+    // session-set may have changed the limit values themselves, and
+    // Engine::apply_settings() rebuilds the pack, so the effective
+    // (schedule-aware) limits must be re-asserted after it. An
+    // early return on an unchanged state dropped the alt window
+    // whenever session-set ran inside it. alt_active_ is kept as
+    // the last applied state for bookkeeping.
     alt_active_ = alt_on;
     auto const limit_bps = [](std::uint32_t kibs, bool enabled) {
         return enabled ? kibs_to_bps(kibs, true) : 0;
@@ -2692,20 +2746,29 @@ void TorrentStore::write_transmission_resume(lt::save_resume_data_alert const& r
                     }
                 }
             }
+            // "all" only when every used bit is 1: all full bytes
+            // 0xff and, in the last byte, all used bits set. Padding
+            // bits in the last byte are ignored (they are 0 when the
+            // bitfield was built above, so requiring the whole last
+            // byte to be 0xff would never match, and checking only
+            // the padding bits would match almost any partial torrent).
             bool blocks_all = true;
             bool blocks_any = false;
-            for (unsigned char byte : block_bits)
+            std::size_t const remainder = static_cast<std::size_t>(total_blocks % 8);
+            for (std::size_t i = 0; i < block_bits.size(); ++i)
             {
-                blocks_all = blocks_all && byte == 0xff;
+                unsigned char const byte = static_cast<unsigned char>(block_bits[i]);
                 blocks_any = blocks_any || byte != 0;
-            }
-            // The last byte may hold padding bits: treat a fully set
-            // used range as "all" only when every used block is set.
-            if (blocks_all && (total_blocks % 8) != 0)
-            {
-                unsigned char const used_mask =
-                    static_cast<unsigned char>(0xffu << (8 - (total_blocks % 8)));
-                blocks_all = (static_cast<unsigned char>(block_bits.back()) & ~used_mask) == 0;
+                if (i + 1 < block_bits.size() || remainder == 0)
+                {
+                    blocks_all = blocks_all && byte == 0xff;
+                }
+                else
+                {
+                    unsigned char const used_mask =
+                        static_cast<unsigned char>(0xffu << (8 - remainder));
+                    blocks_all = blocks_all && (byte & used_mask) == used_mask;
+                }
             }
             blocks = blocks_all ? "all" : (blocks_any ? block_bits : "none");
         }

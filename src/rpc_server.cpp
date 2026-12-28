@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include <libtorrent/announce_entry.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_status.hpp>
 #include <libtorrent/torrent_handle.hpp>
@@ -148,6 +149,57 @@ std::vector<int> get_int_vector_arg(nlohmann::json const& args, std::string cons
     return out;
 }
 
+// A string argument spelled either as a single string or as an
+// array of strings (tracker_add and the single-string tracker
+// forms). Empty when absent or of another shape.
+std::vector<std::string> string_or_string_vector_arg(nlohmann::json const& args,
+                                                     std::string const& key)
+{
+    std::vector<std::string> out;
+    if (auto const* value = arg_find(args, key); value != nullptr)
+    {
+        if (value->is_string())
+        {
+            out.push_back(value->get<std::string>());
+        }
+        else if (value->is_array())
+        {
+            for (auto const& element : *value)
+            {
+                if (element.is_string())
+                {
+                    out.push_back(element.get<std::string>());
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Tracker URLs of `id` in handle.trackers() order, i.e. indexed by
+// the tracker ids used by tracker_remove / tracker_replace. Empty
+// when the handle is unavailable.
+std::vector<std::string> tracker_urls_for_id(TorrentStore const& store, int id)
+{
+    std::vector<std::string> out;
+    auto const found = store.handle(id);
+    if (!found)
+    {
+        return out;
+    }
+    try
+    {
+        for (auto const& entry : found->trackers())
+        {
+            out.push_back(entry.url);
+        }
+    }
+    catch (...)
+    {
+    }
+    return out;
+}
+
 // A JSON object mapping stringified file indices to values, e.g.
 // {"0": -1, "2": true} for the legacy priority / wanted maps.
 std::vector<std::pair<int, nlohmann::json>> get_index_map_arg(
@@ -271,6 +323,17 @@ bool host_in_whitelist(std::string const& address, std::string const& whitelist)
         }
     }
     return false;
+}
+
+// rpc-whitelist is comma-separated ("127.0.0.1,::1"), unlike
+// rpc-host-whitelist's one-entry-per-line form. Entries may be
+// exact addresses, CIDR ranges, or "*": normalise commas to
+// newlines and reuse host_in_whitelist() (which trims entries).
+bool ip_in_comma_list(std::string const& address, std::string const& comma_list)
+{
+    std::string lines = comma_list;
+    std::replace(lines.begin(), lines.end(), ',', '\n');
+    return host_in_whitelist(address, lines);
 }
 
 // --- Settings mutation helpers (session-set) -------------------------------
@@ -572,8 +635,12 @@ std::optional<int> parse_id_value(nlohmann::json const& element,
     std::string const wanted = lowercased(text);
     for (auto const& meta : metas)
     {
-        // sha1_hash::to_string() is the lowercase hex form.
-        if (meta.has_info_hash && lowercased(meta.info_hash.to_string()) == wanted)
+        // sha1_hash::to_string() is the 20 raw bytes, not hex: compare
+        // against the uppercase hex form (case-insensitively), and
+        // also against the raw bytes for a binary-spelled hash.
+        if (meta.has_info_hash
+            && (lowercased(hash_string_hex(meta.info_hash)) == wanted
+                || lowercased(meta.info_hash.to_string()) == wanted))
         {
             return meta.id;
         }
@@ -1045,6 +1112,20 @@ HttpResponse RpcServer::handle(HttpRequest const& req)
         return response;
     }
 
+    // Legacy rpc-whitelist: comma-separated exact / CIDR entries
+    // (default "127.0.0.1,::1"), checked independently of
+    // rpc-host-whitelist. An empty list disables the check; unknown
+    // peer addresses (hand-built test requests) pass through.
+    if (settings_.rpc_whitelist_enabled && !settings_.rpc_whitelist.empty()
+        && !req.remote_address.empty()
+        && !ip_in_comma_list(req.remote_address, settings_.rpc_whitelist))
+    {
+        HttpResponse response;
+        response.status = 403;
+        response.body = "";
+        return response;
+    }
+
     // Session-id handshake: clients retry with the issued id.
     if (get_header(req, "x-transmission-session-id") != session_id_)
     {
@@ -1258,6 +1339,11 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         apply_session_set(settings_, arguments);
         store_.set_settings(settings_);
         engine_.apply_settings(settings_);
+        // Recompute the effective alt state from the schedule and
+        // re-assert it: apply_settings() rebuilds the pack, so
+        // without this a session-set inside an alt window (or with a
+        // changed alt limit) could leave the normal limits in place.
+        store_.refresh_alt_speed();
         if (arguments.contains("blocklist-enabled") || arguments.contains("blocklist-url")
             || arguments.contains("blocklist_enabled") || arguments.contains("blocklist_url"))
         {
@@ -1509,7 +1595,27 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
 
     if (normalized == "torrent-remove")
     {
-        bool const delete_files = get_bool_arg(arguments, "delete-files", false);
+        // delete-files is the legacy spelling; delete_local_data /
+        // deleteLocalData name the same flag. First present spelling
+        // wins.
+        bool const delete_files = [&] {
+            if (auto const value = get_bool_arg_opt(arguments, "delete-files");
+                value.has_value())
+            {
+                return *value;
+            }
+            if (auto const value = get_bool_arg_opt(arguments, "delete-local-data");
+                value.has_value())
+            {
+                return *value;
+            }
+            if (auto it = arguments.find("deleteLocalData");
+                it != arguments.end() && it->is_boolean())
+            {
+                return it->get<bool>();
+            }
+            return false;
+        }();
         store_.remove(resolve_ids(arguments, store_.metas()), delete_files);
         return empty_arguments();
     }
@@ -1536,9 +1642,10 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             }
             return std::optional<bool>{};
         }();
-        // Rate limits, per direction: a limit without its enabled flag
-        // implies enabled; an enabled flag without a limit only
-        // toggles the flag, keeping the stored limit.
+        // Rate limits, per direction: an enabled flag without a
+        // limit only toggles the flag, keeping the stored limit. A
+        // limit without an enabled flag keeps the stored enabled
+        // flag (resolved per id below), rather than forcing it on.
         auto const download_limit = get_int_arg(arguments, "download-limit");
         auto const upload_limit = get_int_arg(arguments, "upload-limit");
         bool const download_limit_present = arg_find(arguments, "download-limit") != nullptr;
@@ -1549,18 +1656,97 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             || arg_find(arguments, "upload-limit-enabled") != nullptr;
         bool const download_enabled = get_bool_arg(arguments, "download-limited",
                                                    get_bool_arg(arguments, "download-limit-enabled",
-                                                                download_limit_present));
+                                                                false));
         bool const upload_enabled = get_bool_arg(arguments, "upload-limited",
                                                   get_bool_arg(arguments, "upload-limit-enabled",
-                                                               upload_limit_present));
+                                                               false));
         std::optional<std::string> const group = get_string_arg(arguments, "group");
         std::optional<std::string> const tracker_list = get_string_arg(arguments, "tracker-list");
-        std::optional<std::string> const tracker_add = get_string_arg(arguments, "tracker-add");
-        std::optional<std::string> const tracker_remove = get_string_arg(arguments, "tracker-remove");
-        std::optional<std::string> const tracker_replace_old = get_string_arg(arguments, "tracker-replace");
-        // tracker_replace in upstream is an array [old, new].
-        std::vector<std::string> const tracker_replace_pair =
-            get_string_vector_arg(arguments, "tracker-replace");
+        // tracker_add: array of URLs upstream, single string also
+        // accepted. tracker_remove: array of tracker ids upstream,
+        // single string / array of URL strings also accepted.
+        // tracker_replace: flat [id, url, id, url, ...] upstream,
+        // [old-url, new-url] string pairs also accepted.
+        std::vector<std::string> const tracker_add_urls =
+            string_or_string_vector_arg(arguments, "tracker-add");
+        std::vector<int> tracker_remove_ids;
+        std::vector<std::string> tracker_remove_urls;
+        if (auto const* value = arg_find(arguments, "tracker-remove"); value != nullptr)
+        {
+            if (value->is_string())
+            {
+                tracker_remove_urls.push_back(value->get<std::string>());
+            }
+            else if (value->is_number_integer() || value->is_number_unsigned())
+            {
+                tracker_remove_ids.push_back(static_cast<int>(value->get<std::int64_t>()));
+            }
+            else if (value->is_array())
+            {
+                for (auto const& element : *value)
+                {
+                    if (element.is_number_integer() || element.is_number_unsigned())
+                    {
+                        tracker_remove_ids.push_back(static_cast<int>(element.get<std::int64_t>()));
+                    }
+                    else if (element.is_string())
+                    {
+                        std::string const text = element.get<std::string>();
+                        // A bare integer names a tracker id; anything
+                        // else (a URL) names a tracker directly.
+                        try
+                        {
+                            std::size_t consumed = 0;
+                            long const parsed = std::stol(text, &consumed);
+                            if (consumed == text.size())
+                            {
+                                tracker_remove_ids.push_back(static_cast<int>(parsed));
+                            }
+                            else
+                            {
+                                tracker_remove_urls.push_back(text);
+                            }
+                        }
+                        catch (...)
+                        {
+                            tracker_remove_urls.push_back(text);
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<std::pair<int, std::string>> tracker_replace_by_id;
+        std::vector<std::pair<std::string, std::string>> tracker_replace_by_url;
+        if (auto const* value = arg_find(arguments, "tracker-replace"); value != nullptr)
+        {
+            if (value->is_string())
+            {
+                if (auto const replacement = get_string_arg(arguments, "tracker-replace-new");
+                    replacement.has_value())
+                {
+                    tracker_replace_by_url.emplace_back(value->get<std::string>(), *replacement);
+                }
+            }
+            else if (value->is_array())
+            {
+                for (std::size_t i = 0; i + 1 < value->size(); i += 2)
+                {
+                    auto const& first = (*value)[i];
+                    auto const& second = (*value)[i + 1];
+                    if ((first.is_number_integer() || first.is_number_unsigned())
+                        && second.is_string())
+                    {
+                        tracker_replace_by_id.emplace_back(
+                            static_cast<int>(first.get<std::int64_t>()), second.get<std::string>());
+                    }
+                    else if (first.is_string() && second.is_string())
+                    {
+                        tracker_replace_by_url.emplace_back(
+                            first.get<std::string>(), second.get<std::string>());
+                    }
+                }
+            }
+        }
         std::optional<bool> const sequential = [&]() -> std::optional<bool> {
             if (auto const* value = arg_find(arguments, "sequential-download");
                 value != nullptr && value->is_boolean())
@@ -1584,6 +1770,10 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
 
         for (int const id : resolve_ids(arguments, store_.metas()))
         {
+            // Snapshot before any setter for this id runs: a
+            // limit-only update preserves the stored enabled flag /
+            // mode from here, instead of defaulting them.
+            auto const prior_meta = store_.meta(id);
             if (location.has_value())
             {
                 store_.set_download_dir(id, std::filesystem::path(*location));
@@ -1615,23 +1805,23 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             }
             if (auto const* value = arg_find(arguments, "seed-ratio-limit"); value != nullptr && value->is_number())
             {
-                int const mode = get_int_arg(arguments, "seed-ratio-mode").value_or(0);
+                int const mode = get_int_arg(arguments, "seed-ratio-mode")
+                    .value_or(prior_meta ? prior_meta->seed_ratio_mode : 0);
                 store_.set_seed_ratio(id, value->get<double>(), mode);
             }
             else if (auto const mode = get_int_arg(arguments, "seed-ratio-mode"); mode.has_value())
             {
-                auto const meta = store_.meta(id);
-                store_.set_seed_ratio(id, meta ? meta->seed_ratio_limit : -1.0, *mode);
+                store_.set_seed_ratio(id, prior_meta ? prior_meta->seed_ratio_limit : -1.0, *mode);
             }
             if (auto const limit = get_int_arg(arguments, "seed-idle-limit"); limit.has_value())
             {
-                int const mode = get_int_arg(arguments, "seed-idle-mode").value_or(0);
+                int const mode = get_int_arg(arguments, "seed-idle-mode")
+                    .value_or(prior_meta ? prior_meta->seed_idle_mode : 0);
                 store_.set_seed_idle(id, *limit, mode);
             }
             else if (auto const mode = get_int_arg(arguments, "seed-idle-mode"); mode.has_value())
             {
-                auto const meta = store_.meta(id);
-                store_.set_seed_idle(id, meta ? meta->seed_idle_limit : -1, *mode);
+                store_.set_seed_idle(id, prior_meta ? prior_meta->seed_idle_limit : -1, *mode);
             }
             if (group.has_value())
             {
@@ -1639,7 +1829,10 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             }
             if (download_limit_present && download_limit.has_value())
             {
-                store_.set_download_limit(id, *download_limit, download_enabled);
+                bool const enabled = download_enabled_present
+                    ? download_enabled
+                    : (prior_meta ? prior_meta->download_limited : false);
+                store_.set_download_limit(id, *download_limit, enabled);
             }
             else if (download_enabled_present)
             {
@@ -1647,7 +1840,10 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             }
             if (upload_limit_present && upload_limit.has_value())
             {
-                store_.set_upload_limit(id, *upload_limit, upload_enabled);
+                bool const enabled = upload_enabled_present
+                    ? upload_enabled
+                    : (prior_meta ? prior_meta->upload_limited : false);
+                store_.set_upload_limit(id, *upload_limit, enabled);
             }
             else if (upload_enabled_present)
             {
@@ -1712,25 +1908,48 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             }
             else
             {
-                if (tracker_add.has_value())
+                for (std::string const& url : tracker_add_urls)
                 {
-                    store_.tracker_add(id, *tracker_add);
+                    store_.tracker_add(id, url);
                 }
-                if (tracker_remove.has_value())
+                if (!tracker_remove_ids.empty() || !tracker_remove_urls.empty())
                 {
-                    store_.tracker_remove(id, *tracker_remove);
-                }
-                if (tracker_replace_pair.size() >= 2)
-                {
-                    store_.tracker_replace(id, tracker_replace_pair[0], tracker_replace_pair[1]);
-                }
-                else if (tracker_replace_old.has_value()
-                    && arg_find(arguments, "tracker-replace-new") != nullptr)
-                {
-                    if (auto const replacement = get_string_arg(arguments, "tracker-replace-new");
-                        replacement.has_value())
+                    // Resolve ids against the current tracker list
+                    // first, so several removals do not shift each
+                    // other's index.
+                    std::vector<std::string> remove_urls = tracker_remove_urls;
+                    std::vector<std::string> const current = tracker_urls_for_id(store_, id);
+                    for (int const tracker_id : tracker_remove_ids)
                     {
-                        store_.tracker_replace(id, *tracker_replace_old, *replacement);
+                        if (tracker_id >= 0
+                            && static_cast<std::size_t>(tracker_id) < current.size())
+                        {
+                            remove_urls.push_back(current[static_cast<std::size_t>(tracker_id)]);
+                        }
+                    }
+                    for (std::string const& url : remove_urls)
+                    {
+                        store_.tracker_remove(id, url);
+                    }
+                }
+                if (!tracker_replace_by_id.empty() || !tracker_replace_by_url.empty())
+                {
+                    // Same snapshot idea for id -> url resolution.
+                    std::vector<std::pair<std::string, std::string>> replacements =
+                        tracker_replace_by_url;
+                    std::vector<std::string> const current = tracker_urls_for_id(store_, id);
+                    for (auto const& [tracker_id, new_url] : tracker_replace_by_id)
+                    {
+                        if (tracker_id >= 0
+                            && static_cast<std::size_t>(tracker_id) < current.size())
+                        {
+                            replacements.emplace_back(
+                                current[static_cast<std::size_t>(tracker_id)], new_url);
+                        }
+                    }
+                    for (auto const& [old_url, new_url] : replacements)
+                    {
+                        store_.tracker_replace(id, old_url, new_url);
                     }
                 }
             }
@@ -1757,8 +1976,9 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         {
             path = std::filesystem::path(*requested);
         }
-        std::int64_t available = 0;
-        std::int64_t total = 0;
+        // -1/-1 on error (e.g. a path that does not exist), not 0/0.
+        std::int64_t available = -1;
+        std::int64_t total = -1;
         std::error_code ec;
         auto const info = std::filesystem::space(path, ec);
         if (!ec)
@@ -1799,9 +2019,12 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
     if (normalized == "blocklist-update")
     {
         store_.update_blocklist(settings_);
+        auto const size = static_cast<std::int64_t>(store_.blocklist_size());
+        // Only the blocklist size: underscore spelling upstream,
+        // hyphenated legacy spelling alongside it.
         return nlohmann::json{
-            {"total-size", static_cast<std::int64_t>(store_.blocklist_size())},
-            {"last-updated-time", store_.blocklist_updated()},
+            {"blocklist_size", size},
+            {"blocklist-size", size},
         };
     }
 

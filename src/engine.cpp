@@ -50,11 +50,15 @@ Engine::Engine(Settings const& settings)
     ::umask(static_cast<mode_t>(settings_.umask));
 #endif
     // peer_port_random_on_start: pick once from the configured range
-    // and keep it in the Engine's copy; build_listen_interfaces then
-    // uses a fixed port instead of 0.
+    // and keep it in the Engine's copy (settings_.peer_port). The
+    // pack build below clears peer_port_random_on_start when a port
+    // was picked, so build_listen_interfaces() uses that picked
+    // port instead of returning 0 (OS-chosen).
+    bool picked_port = false;
     if (auto const picked = pick_random_port(settings_); picked != 0)
     {
         settings_.peer_port = picked;
+        picked_port = true;
     }
     // The settings_pack carries listen_interfaces (peer_port + bind
     // addresses, via settings_map), so the session opens its listen
@@ -62,7 +66,12 @@ Engine::Engine(Settings const& settings)
     // Default extensions are installed explicitly (ut_metadata,
     // smart_ban, and ut_pex only when pex_enabled) so the flag is
     // real; session_params(pack) alone would always add all three.
-    auto const pack = make_settings_pack(settings_);
+    auto pack_settings = settings_;
+    if (picked_port)
+    {
+        pack_settings.peer_port_random_on_start = false;
+    }
+    auto const pack = make_settings_pack(pack_settings);
     using wrapper = lt::aux::session_impl::session_plugin_wrapper;
     std::vector<std::shared_ptr<lt::plugin>> extensions;
     extensions.emplace_back(std::make_shared<wrapper>(lt::create_ut_metadata_plugin));
@@ -119,15 +128,27 @@ void Engine::stop()
 void Engine::apply_settings(Settings const& settings)
 {
     settings_ = settings;
+    // Re-pick when peer_port_random_on_start (as in the ctor), and
+    // keep the picked port in settings_.peer_port. Clear the flag
+    // only for the pack build, so build_listen_interfaces() uses
+    // the picked port instead of 0; an unpicked (invalid range)
+    // setting still yields 0.
+    bool picked_port = false;
     if (auto const picked = pick_random_port(settings_); picked != 0)
     {
         settings_.peer_port = picked;
+        picked_port = true;
+    }
+    auto pack_settings = settings_;
+    if (picked_port)
+    {
+        pack_settings.peer_port_random_on_start = false;
     }
     // apply_settings() is thread-safe and re-applies
     // listen_interfaces (peer_port / bind addresses), so a port
     // change while running re-opens the listen sockets without
     // extra listen_on() calls.
-    session_->apply_settings(make_settings_pack(settings_));
+    session_->apply_settings(make_settings_pack(pack_settings));
 }
 
 libtorrent::session& Engine::session()

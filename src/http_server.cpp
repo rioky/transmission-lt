@@ -545,7 +545,14 @@ void HttpServer::stop()
     }
     if (accept_thread_.joinable())
     {
-        accept_thread_.join();
+        if (accept_thread_.get_id() == std::this_thread::get_id())
+        {
+            accept_thread_.detach(); // called from the accept thread: do not self-join
+        }
+        else
+        {
+            accept_thread_.join();
+        }
     }
 
     std::vector<std::thread> workers;
@@ -555,7 +562,21 @@ void HttpServer::stop()
     }
     for (auto& worker : workers)
     {
-        if (worker.joinable())
+        if (!worker.joinable())
+        {
+            continue;
+        }
+        if (worker.get_id() == std::this_thread::get_id())
+        {
+            // The handler runs in a worker thread and session-set
+            // calls stop() from inside it: joining ourselves would
+            // std::terminate. Detach instead -- the thread finishes
+            // (send_response + close) and exits on its own, and a
+            // joinable std::thread left in `workers` would terminate
+            // in the vector's destructor.
+            worker.detach();
+        }
+        else
         {
             worker.join();
         }
