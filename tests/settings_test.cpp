@@ -122,6 +122,60 @@ void test_cache_size_alias()
     std::cout << "cache-size alias OK\n";
 }
 
+void test_upstream_forms()
+{
+    // Tr5 style: snake_case keys, int enum forms (upstream's
+    // current default file style).
+    Settings s;
+    s.load_from_json(nlohmann::json::parse(R"({
+        "message_level": 3,
+        "preallocation": 2,
+        "encryption": 0,
+        "alt_speed_time_day": 62,
+        "preferred_transports": [1],
+        "peer_socket_diffserv": "ef",
+        "rpc_socket_mode": "0750",
+        "proxy_url": "socks5://proxy.example:1080",
+        "sequential_download": true,
+        "seed_ratio_limit": 2.5,
+        "seed_ratio_limited": true,
+        "cache_size_mb": 64,
+        "umask": "022"
+    })"));
+    assert(s.message_level == "warn");
+    assert(s.preallocation == "full");
+    assert(s.encryption == "allowed");
+    assert(s.alt_speed_time_day == "weekdays");
+    assert((s.preferred_transports == std::vector<std::string>{ "tcp" }));
+    assert(s.peer_socket_diffserv == 0xb8);
+    assert(s.rpc_socket_mode == 0750);
+    assert(s.proxy_url == "socks5://proxy.example:1080");
+    assert(s.sequential_download == true);
+    assert(s.seed_ratio_limit == 2.5);
+    assert(s.ratio_limit_enabled == true);
+    assert(s.cache_size_mib == 64);
+    assert(s.umask == 022);
+
+    // Tr4 legacy names.
+    Settings legacy;
+    legacy.load_from_json(nlohmann::json::parse(
+        R"({"ratio-limit": 1.5, "ratio-limit-enabled": true, "peer-socket-tos": "cs5"})"));
+    assert(legacy.seed_ratio_limit == 1.5);
+    assert(legacy.ratio_limit_enabled == true);
+    assert(legacy.peer_socket_diffserv == 0xa0);
+
+    // What lt writes reads back unchanged (int forms, both keys).
+    auto const dumped = s.to_json();
+    assert(dumped["message-level"] == 3);
+    assert(dumped["preallocation"] == 2);
+    assert(dumped["alt-speed-time-day"] == 62);
+    assert(dumped["preferred_transports"] == nlohmann::json::array({ 1 }));
+    Settings reloaded;
+    reloaded.load_from_json(dumped);
+    assert(reloaded.to_json().dump() == dumped.dump());
+    std::cout << "upstream forms OK\n";
+}
+
 } // namespace
 
 int main()
@@ -131,6 +185,7 @@ int main()
     test_missing_keys_keep_defaults_and_bad_types_ignored();
     test_file_round_trip();
     test_cache_size_alias();
+    test_upstream_forms();
     std::cout << "all settings tests passed\n";
     return 0;
 }

@@ -546,9 +546,65 @@ void TorrentStore::sweep_loop()
 
 void TorrentStore::set_settings(Settings const& settings)
 {
+    std::vector<int> ids;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         settings_ = settings;
+        ids.reserve(metas_.size());
+        for (auto const& [id, meta] : metas_)
+        {
+            (void)meta;
+            ids.push_back(id);
+        }
+    }
+    // Re-apply the session-level per-torrent defaults to existing
+    // torrents (they were applied only at add before): peer/upload
+    // caps (peer-limit only where the torrent has no own override),
+    // sequential download, and the PEX toggle via the per-torrent
+    // disable_pex flag (libtorrent 2.0.16 has no session-level
+    // add/remove plugin).
+    for (int id : ids)
+    {
+        auto const found = handle(id);
+        if (!found)
+        {
+            continue;
+        }
+        bool has_peer_limit = false;
+        int stored_from_piece = -1;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto const it = metas_.find(id);
+            if (it == metas_.end())
+            {
+                continue;
+            }
+            has_peer_limit = it->second.has_peer_limit;
+            it->second.sequential_download = settings.sequential_download;
+            stored_from_piece = it->second.sequential_download_from_piece;
+        }
+        if (!has_peer_limit)
+        {
+            found->set_max_connections(clamp_to_int(settings.peer_limit_per_torrent));
+        }
+        found->set_max_uploads(clamp_to_int(settings.upload_slots_per_torrent));
+        if (settings.sequential_download)
+        {
+            found->set_flags(lt::torrent_flags::sequential_download);
+        }
+        else
+        {
+            found->unset_flags(lt::torrent_flags::sequential_download);
+        }
+        apply_sequential_download_deadlines(*found, settings.sequential_download, stored_from_piece);
+        if (settings.pex_enabled)
+        {
+            found->unset_flags(lt::torrent_flags::disable_pex);
+        }
+        else
+        {
+            found->set_flags(lt::torrent_flags::disable_pex);
+        }
     }
     refresh_queue_activation(); // queue size/enabled may have changed
     refresh_alt_speed(); // alt schedule / limits may have changed
@@ -3786,6 +3842,8 @@ bool TorrentStore::update_blocklist(Settings const& settings)
 {
     if (!settings.blocklist_enabled || settings.blocklist_url.empty())
     {
+        // Clear a filter left by a previous enabled state.
+        engine_.session().set_ip_filter(lt::ip_filter{});
         return false;
     }
     std::string const url = settings.blocklist_url;

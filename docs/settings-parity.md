@@ -15,6 +15,21 @@ Status legend:
 
 84 known keys: ~73 full, ~3 approx, ~8 stored.
 
+**Spellings.** Upstream writes `settings.json` in two styles: Tr4
+(hyphenated keys, some values as ints) and Tr5 (snake_case keys).
+Load normalizes both: snake_case keys become hyphenated, legacy
+`ratio-limit` / `peer-socket-tos` fold in, and int enum forms become
+strings (`message-level` 0–6, `preallocation` 0–2, `encryption`
+0–2, `alt-speed-time-day` as a `TR_SCHED_*` bitmask,
+`preferred-transports` as `[0=utp, 1=tcp]`, `peer-socket-diffserv`
+as a name, `umask` / `rpc-socket-mode` as octal strings). Save
+writes the upstream-canonical forms back (int enums, both key
+spellings where upstream accepts either), so files written here
+round-trip through upstream. `session-set` accepts hyphenated,
+snake_case and camelCase spellings, plus the same int forms;
+`session-get` reports `alt-speed-time-day` and
+`preferred-transports` as ints.
+
 ## Session settings
 
 | Key | Default | Status | Handling |
@@ -25,44 +40,44 @@ Status legend:
 | `bind-address-ipv6` | `""` | full | `listen_interfaces` / `outgoing_interfaces` |
 | `blocklist-enabled` | `false` | full | `update_blocklist()` on start / `blocklist-update` |
 | `blocklist-url` | `http://www.example.com/blocklist` | full | file / `http://` / `https://` fetch |
-| `cache-size-mb` | 4 | full | disk-cache size in MiB (RAM cache for blocks read while seeding); `cache-size-mib` is the fallback spelling, both written on save |
-| `cache-size-mib` | — | full | alias of `cache-size-mb` |
+| `cache-size-mb` | 4 | stored | disk-cache size in MiB (RAM cache for blocks read while seeding); mapped to `cache_size`, but libtorrent 2.0.16 has no consumer for it; `cache-size-mib` is the fallback spelling, both written on save |
+| `cache-size-mib` | — | stored | alias of `cache-size-mb` |
 | `dht-enabled` | `true` | full | `settings_map` → `enable_dht` |
 | `download-dir` | user Downloads | full | default `save_path` on add |
 | `download-queue-enabled` | `true` | full | own download queue policy |
 | `download-queue-size` | 5 | full | own download queue slots |
-| `encryption` | `preferred` | approx | `required`/`preferred` → RC4, `allowed` → plain |
+| `encryption` | `preferred` | approx | `required` → RC4 only, `preferred`/`allowed` → RC4 first, `tolerated` → plain out |
 | `idle-seeding-limit` | 30 min | full | sweep (modes 0/1/2) |
 | `idle-seeding-limit-enabled` | `false` | full | sweep gate |
 | `incomplete-dir` | user Downloads | full | `save_path` until complete, then move |
 | `incomplete-dir-enabled` | `false` | full | incomplete-dir gate |
-| `ip-endpoints-ipv4` | `https://ip4.transmissionbt.com/` | stored | no libtorrent equivalent (`announce-ip` only) |
-| `ip-endpoints-ipv6` | `https://ip6.transmissionbt.com/` | stored | no libtorrent equivalent |
+| `ip-endpoints-ipv4` | `https://ip4.transmissionbt.com/` | stored | startup-only fetch (when `announce-ip` empty + enabled); no libtorrent equivalent |
+| `ip-endpoints-ipv6` | `https://ip6.transmissionbt.com/` | stored | startup-only fetch (when `announce-ip` empty + enabled); no libtorrent equivalent |
 | `lpd-enabled` | `true` | full | `settings_map` → `enable_lsd` |
 | `message-level` | `info` | full | mapped onto `alert_mask` (off / critical / error / warn / info / trace) |
 | `peer-congestion-algorithm` | `""` | stored | no direct libtorrent 2.0.16 knob (only uTP gain factors) |
 | `peer-limit-global` | 200 | full | `connections_limit` |
-| `peer-limit-per-torrent` | 50 | full | default `set_max_connections()` on add |
+| `peer-limit-per-torrent` | 50 | full | `set_max_connections()` on add and on `session-set` (torrents with an own `peer-limit` keep theirs) |
 | `peer-port` | 51413 | full | `listen_interfaces`; `session-set` re-applies live |
-| `peer-port-random-high` | 65535 | full | port picked uniformly in `[low, high]` at start and on `session-set` |
-| `peer-port-random-low` | 49152 | full | port picked uniformly in `[low, high]` at start and on `session-set` |
-| `peer-port-random-on-start` | `false` | full | listens on port 0 |
-| `peer-socket-diffserv` | `0x04` | full | `settings_map` → `peer_dscp` |
-| `pex-enabled` | `true` | full | explicit plugin set at session construction (`ut_pex` only when enabled) |
+| `peer-port-random-high` | 65535 | full | port picked uniformly in `[low, high]` once, when the flag turns on |
+| `peer-port-random-low` | 49152 | full | port picked uniformly in `[low, high]` once, when the flag turns on |
+| `peer-port-random-on-start` | `false` | full | picked port kept across later `session-set` calls |
+| `peer-socket-diffserv` | `0x04` | full | `settings_map` → `peer_dscp`; name (`"le"`, `"ef"`, …) or int on load |
+| `pex-enabled` | `true` | full | explicit plugin set at construction; live via per-torrent `disable_pex` on `session-set` |
 | `port-forwarding-enabled` | `true` | full | UPnP + NAT-PMP |
 | `preallocation` | `sparse` | full | per-torrent `storage_mode_t` |
-| `preferred-transports` | `["utp", "tcp"]` | approx | µTP on/off only; order beyond first ignored |
-| `proxy-url` | absent | full | `proxy_hostname` / `proxy_port` / `proxy_type` |
+| `preferred-transports` | `["utp", "tcp"]` | approx | µTP on/off only; order beyond first ignored; int codes `[0, 1]` in RPC / file |
+| `proxy-url` | absent | full | `proxy_hostname` / `proxy_port` / `proxy_type`; `socks5` resolves locally, `socks5h` via proxy |
 | `queue-stalled-enabled` | `true` | full | sweep demotes stalled queued torrents |
 | `queue-stalled-minutes` | 30 | full | sweep threshold |
-| `rename-partial-files` | `true` | stored | no `incomplete_files_ext` in 2.0.16; rename on pause instead |
-| `reqq` | 2000 | full | `max_out_request_queue` |
+| `rename-partial-files` | `true` | full | `.part` suffix on pause, stripped on resume / completion |
+| `reqq` | 2000 | full | `max_out_request_queue` + `max_allowed_in_request_queue` |
 | `scrape-paused-torrents-enabled` | `true` | stored | no flag in libtorrent 2.0.16; no separate scrape timer |
 | `seed-queue-enabled` | `false` | full | own seed queue policy |
 | `seed-queue-size` | 10 | full | own seed queue slots |
 | `seed-ratio-limit` | 2.0 | full | sweep (modes 0/1/2) |
 | `seed-ratio-limited` | `false` | full | sweep gate |
-| `sleep-per-seconds-during-verify` | 100 ms | stored | field kept, not throttled |
+| `sleep-per-seconds-during-verify` | 100 ms | stored | mapped to `file_checks_delay_per_block`, but no consumer in libtorrent 2.0.16 |
 | `speed-limit-down` | 100 KiB/s | full | `download_rate_limit` |
 | `speed-limit-down-enabled` | `false` | full | applied only when enabled |
 | `speed-limit-up` | 100 KiB/s | full | `upload_rate_limit` |
@@ -71,8 +86,8 @@ Status legend:
 | `torrent-added-verify-mode` | `fast` | full | `fast` trusts resume `have_pieces`; `full` clears them on restore for a full recheck |
 | `torrent-complete-verify-enabled` | `false` | full | `force_recheck()` on `torrent_finished_alert` (guarded against the recheck's own finish) |
 | `trash-original-torrent-files` | `false` | full | deletes the source `.torrent` after add |
-| `umask` | `022` | stored | POSIX `umask()` not applied |
-| `upload-slots-per-torrent` | 8 | full | `set_max_uploads()` on add |
+| `umask` | `022` | full | POSIX `umask()` at construction and on `session-set` |
+| `upload-slots-per-torrent` | 8 | full | `set_max_uploads()` on add and on `session-set` |
 | `utp-enabled` | `true` | approx | derived from `preferred-transports` |
 
 ## Alt-speed settings
@@ -100,11 +115,11 @@ Status legend:
 | `rpc-host-whitelist-enabled` | `true` | full | whitelist gate (empty list disables) |
 | `rpc-password` | `""` | full | plain or 40-char SHA1 hex digest |
 | `rpc-port` | 9091 | full | HTTP listen port (0 = ephemeral) |
-| `rpc-socket-mode` | `0750` | stored | HTTP only, no unix socket |
+| `rpc-socket-mode` | `0750` | stored | HTTP only, no unix socket; octal string on load |
 | `rpc-url` | `/transmission/rpc` | full | prefix: `/transmission/` and `/transmission/rpc` both served |
 | `rpc-username` | `""` | full | HTTP Basic auth gate |
-| `rpc-whitelist` | `127.0.0.1,::1` | stored | legacy spelling; `session-get` only |
-| `rpc-whitelist-enabled` | `true` | stored | legacy spelling; `session-get` only |
+| `rpc-whitelist` | `127.0.0.1,::1` | full | exact / CIDR / IPv4 wildcards (`192.168.1.*`) / `*` |
+| `rpc-whitelist-enabled` | `true` | full | whitelist gate (empty list disables) |
 
 ## Scripts
 
@@ -118,14 +133,18 @@ Status legend:
 
 | Key | Default | Status | Handling |
 |---|---|---|---|
-| `default-trackers` | `""` | full | tiered list appended on add |
-| `sequential-download` | `false` | full | default `sequential_download` on add |
+| `default-trackers` | `""` | approx | tiered list appended on add only; not re-applied on `session-set` / restore |
+| `sequential-download` | `false` | full | `sequential_download` flag on add and on `session-set` (session-set is authoritative for existing torrents) |
 | `start-added-torrents` | `true` | full | default `paused` on add |
 
 ## Gaps to close (in rough priority order)
 
-1. `rename-partial-files` — libtorrent 2.0.16 has no
-   `incomplete_files_ext`; rename files on pause instead.
-2. `umask`, `sleep-per-seconds-during-verify`,
-   `scrape-paused-torrents-enabled`, `ip-endpoints-*`,
-   `peer-congestion-algorithm` — small or cosmetic; keep stored.
+1. `scrape-paused-torrents-enabled` — no consumer yet; libtorrent
+   auto-scrapes only `auto_managed` torrents, and this store clears
+   that flag on add.
+2. `peer-congestion-algorithm` — no libtorrent equivalent (uTP
+   gain factors only); keep stored.
+3. `cache-size-mb` / `sleep-per-seconds-during-verify` — mapped but
+   without a consumer in libtorrent 2.0.16; keep stored.
+4. `default-trackers` — not re-applied to existing torrents on
+   `session-set` / restore.

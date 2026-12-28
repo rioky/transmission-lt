@@ -52,8 +52,9 @@ public:
     // Re-applies settings to the live session via
     // session::apply_settings(); a peer_port / bind-address change
     // re-applies listen_interfaces, so listen sockets re-open.
-    // peer_port_random_on_start re-picks a port in the configured
-    // range on each apply.
+    // peer_port_random_on_start picks a port in the configured
+    // range once (when the flag turns on) and keeps it across later
+    // applies instead of re-rolling on every session-set.
     void apply_settings(Settings const& settings);
 
     // The peer port the session actually listens on (the port picked
@@ -85,6 +86,9 @@ private:
     void dispatch(libtorrent::alert const* alert);
 
     Settings settings_;
+    // True while a peer port picked for peer_port_random_on_start
+    // is in force (settings_.peer_port holds it).
+    bool random_port_active_ = false;
     std::unique_ptr<libtorrent::session> session_;
     std::thread alert_thread_;
     std::atomic<bool> running_{false};

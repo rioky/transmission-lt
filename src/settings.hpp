@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -11,6 +12,125 @@
 // Default download directory (the user's Downloads folder), used as
 // the initial value for download_dir / incomplete_dir.
 std::filesystem::path default_download_dir();
+
+// Alt-speed schedule day bitmask, mirroring upstream's TR_SCHED_*:
+// Sun=1, Mon=2, Tue=4, Wed=8, Thu=16, Fri=32, Sat=64, all=127.
+// "all"/empty -> 127, "weekdays" -> 62, "weekends" -> 65; otherwise a
+// comma-separated list of weekday names (or >=3-letter prefixes).
+inline int sched_day_mask(std::string const& day)
+{
+    std::string lowered = day;
+    for (auto& ch : lowered)
+    {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (lowered.empty() || lowered == "all")
+    {
+        return 127;
+    }
+    if (lowered == "weekdays")
+    {
+        return 62;
+    }
+    if (lowered == "weekends")
+    {
+        return 65;
+    }
+    static constexpr char const* kDays[] = {
+        "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    };
+    int mask = 0;
+    std::size_t start = 0;
+    while (start <= lowered.size())
+    {
+        auto const comma = lowered.find(',', start);
+        std::string token = lowered.substr(start, comma == std::string::npos
+                                                     ? std::string::npos
+                                                     : comma - start);
+        auto const first = token.find_first_not_of(" \t");
+        if (first != std::string::npos)
+        {
+            token.erase(0, first);
+            token.erase(token.find_last_not_of(" \t") + 1);
+        }
+        if (token.size() >= 3)
+        {
+            for (int wday = 0; wday < 7; ++wday)
+            {
+                if (token == kDays[wday] || token == std::string(kDays[wday]).substr(0, token.size()))
+                {
+                    mask |= (1 << wday);
+                    break;
+                }
+            }
+        }
+        if (comma == std::string::npos)
+        {
+            break;
+        }
+        start = comma + 1;
+    }
+    return mask;
+}
+
+// Inverse of sched_day_mask(): 127 -> "all", 62 -> "weekdays",
+// 65 -> "weekends", otherwise the comma-separated full weekday
+// names for the set bits (Sunday first). 0 -> "".
+inline std::string sched_day_name(int mask)
+{
+    if (mask == 127)
+    {
+        return "all";
+    }
+    if (mask == 62)
+    {
+        return "weekdays";
+    }
+    if (mask == 65)
+    {
+        return "weekends";
+    }
+    static constexpr char const* kDays[] = {
+        "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    };
+    std::string out;
+    for (int wday = 0; wday < 7; ++wday)
+    {
+        if (mask & (1 << wday))
+        {
+            if (!out.empty())
+            {
+                out += ',';
+            }
+            out += kDays[wday];
+        }
+    }
+    return out;
+}
+
+// Preferred transports as upstream int codes: "utp" -> 0, "tcp" -> 1
+// (case-insensitive); unknown names are dropped.
+inline std::vector<int> transport_codes(std::vector<std::string> const& transports)
+{
+    std::vector<int> codes;
+    for (auto const& transport : transports)
+    {
+        std::string lowered = transport;
+        for (auto& ch : lowered)
+        {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (lowered == "utp")
+        {
+            codes.push_back(0);
+        }
+        else if (lowered == "tcp")
+        {
+            codes.push_back(1);
+        }
+    }
+    return codes;
+}
 
 // Settings mirrors Transmission's settings.json: one flat JSON object in
 // the config directory, hyphenated keys, defaults matching upstream
@@ -83,7 +203,7 @@ struct Settings
     std::string script_torrent_done_seeding_filename;
 
     // Enum-like string settings, using Transmission's spellings.
-    std::string encryption = "preferred"; // required|preferred|tolerated
+    std::string encryption = "preferred"; // required|preferred|allowed|tolerated
     std::string preallocation = "sparse"; // sparse|full|none
     std::string torrent_added_verify_mode = "fast"; // fast|full
     std::string message_level = "info"; // off|critical|error|warn|info|debug|trace

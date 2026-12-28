@@ -1266,7 +1266,10 @@ nlohmann::json session_get_json(
     entries.push_back({"queue-stalled-enabled", settings.queue_stalled_enabled, {}});
     entries.push_back({"queue-stalled-minutes", static_cast<std::int64_t>(settings.queue_stalled_minutes), {}});
     entries.push_back({"preallocation", settings.preallocation, {}});
-    entries.push_back({"preferred-transports", nlohmann::json(settings.preferred_transports), {}});
+    // Upstream reports preferred-transports as int codes
+    // (0=utp, 1=tcp), not strings.
+    entries.push_back({"preferred-transports",
+                       nlohmann::json{ transport_codes(settings.preferred_transports) }, {}});
     entries.push_back({"proxy-url", settings.proxy_url ? nlohmann::json(*settings.proxy_url)
                                                        : nlohmann::json(nullptr),
                        {}});
@@ -1287,7 +1290,9 @@ nlohmann::json session_get_json(
     entries.push_back({"alt-speed-enabled", settings.alt_speed_enabled, {}});
     entries.push_back({"alt-speed-time-begin",
                        static_cast<std::int64_t>(settings.alt_speed_time_begin), {}});
-    entries.push_back({"alt-speed-time-day", settings.alt_speed_time_day, {}});
+    // Upstream reports alt-speed-time-day as a TR_SCHED_* bitmask.
+    entries.push_back({"alt-speed-time-day",
+                       static_cast<std::int64_t>(sched_day_mask(settings.alt_speed_time_day)), {}});
     entries.push_back({"alt-speed-time-enabled", settings.alt_speed_time_enabled, {}});
     entries.push_back({"alt-speed-time-end",
                        static_cast<std::int64_t>(settings.alt_speed_time_end), {}});

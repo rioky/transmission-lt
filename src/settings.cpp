@@ -1,11 +1,13 @@
 #include "settings.hpp"
 
+#include <cctype>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace
 {
@@ -34,14 +36,14 @@ void take_uint(nlohmann::json const& doc, char const* key, Int& dst)
     }
 }
 
-// umask: a JSON number is the value verbatim, but settings.json also
-// spells it as an octal string (upstream writes "022"), so accept a
-// string of octal digits only -- "022" -> 18. Anything else keeps the
-// current (default) value.
-void take_umask(nlohmann::json const& doc, std::uint32_t& dst)
+// Mode settings (umask, rpc-socket-mode): a JSON number is the value
+// verbatim, but settings.json also spells them as octal strings
+// (upstream writes "022"), so accept a string of octal digits only --
+// "022" -> 18. Anything else keeps the current (default) value.
+void take_octal_mode(nlohmann::json const& doc, char const* key, std::uint32_t& dst)
 {
-    take_uint(doc, "umask", dst);
-    if (auto it = doc.find("umask"); it != doc.end() && it->is_string())
+    take_uint(doc, key, dst);
+    if (auto it = doc.find(key); it != doc.end() && it->is_string())
     {
         auto const text = it->get<std::string>();
         bool octal = !text.empty();
@@ -60,6 +62,11 @@ void take_umask(nlohmann::json const& doc, std::uint32_t& dst)
             }
         }
     }
+}
+
+void take_umask(nlohmann::json const& doc, std::uint32_t& dst)
+{
+    take_octal_mode(doc, "umask", dst);
 }
 
 void take_double(nlohmann::json const& doc, char const* key, double& dst)
@@ -121,7 +128,7 @@ const std::set<std::string>& known_keys()
     static const std::set<std::string> keys = {
         // session
         "announce-ip", "announce-ip-enabled", "bind-address-ipv4", "bind-address-ipv6",
-        "blocklist-enabled", "blocklist-url", "cache-size-mib", "default-trackers",
+        "blocklist-enabled", "blocklist-url", "cache-size-mb", "cache-size-mib", "default-trackers",
         "dht-enabled", "download-dir", "download-queue-enabled", "download-queue-size",
         "encryption", "idle-seeding-limit", "idle-seeding-limit-enabled",
         "incomplete-dir", "incomplete-dir-enabled", "ip-endpoints-ipv4", "ip-endpoints-ipv6",
@@ -151,14 +158,206 @@ const std::set<std::string>& known_keys()
     return keys;
 }
 
+// --- Upstream spellings ----------------------------------------------------
+// Upstream writes settings.json in two styles: Tr4 (hyphenated keys,
+// some values as ints) and Tr5 (snake_case keys). Internal Settings
+// use hyphenated keys and string enum forms, so load_from_json()
+// normalizes a copy of the document first: snake_case keys become
+// hyphenated, legacy Tr4 names are folded in, and int enum forms
+// become strings. to_json() writes the upstream-canonical forms
+// back (int enums, plus both key spellings where upstream accepts
+// either), so files written here round-trip through upstream.
+
+void normalize_upstream_forms(nlohmann::json& doc)
+{
+    // snake_case -> hyphenated for every known key.
+    for (auto const& kebab : known_keys())
+    {
+        std::string snake = kebab;
+        for (auto& ch : snake)
+        {
+            if (ch == '-')
+            {
+                ch = '_';
+            }
+        }
+        if (snake != kebab)
+        {
+            if (auto it = doc.find(snake); it != doc.end())
+            {
+                if (doc.find(kebab) == doc.end())
+                {
+                    doc[kebab] = *it;
+                }
+                doc.erase(it);
+            }
+        }
+    }
+    // Legacy Tr4 names.
+    if (auto it = doc.find("ratio-limit"); it != doc.end())
+    {
+        if (doc.find("seed-ratio-limit") == doc.end())
+        {
+            doc["seed-ratio-limit"] = *it;
+        }
+        doc.erase(it);
+    }
+    if (auto it = doc.find("ratio-limit-enabled"); it != doc.end())
+    {
+        if (doc.find("seed-ratio-limited") == doc.end())
+        {
+            doc["seed-ratio-limited"] = *it;
+        }
+        doc.erase(it);
+    }
+    if (auto it = doc.find("peer-socket-tos"); it != doc.end())
+    {
+        if (doc.find("peer-socket-diffserv") == doc.end())
+        {
+            doc["peer-socket-diffserv"] = *it;
+        }
+        doc.erase(it);
+    }
+    // int enum forms -> string forms.
+    auto int_to_name = [&doc](char const* key, std::vector<char const*> names)
+    {
+        if (auto it = doc.find(key); it != doc.end()
+            && (it->is_number_integer() || it->is_number_unsigned()))
+        {
+            auto const value = it->get<std::int64_t>();
+            if (value >= 0 && static_cast<std::size_t>(value) < names.size())
+            {
+                *it = names[static_cast<std::size_t>(value)];
+            }
+        }
+    };
+    int_to_name("message-level", { "off", "critical", "error", "warn", "info", "debug", "trace" });
+    int_to_name("preallocation", { "none", "sparse", "full" });
+    int_to_name("encryption", { "allowed", "preferred", "required" });
+    if (auto it = doc.find("alt-speed-time-day"); it != doc.end()
+        && (it->is_number_integer() || it->is_number_unsigned()))
+    {
+        *it = sched_day_name(static_cast<int>(it->get<std::int64_t>()));
+    }
+    if (auto it = doc.find("preferred-transports"); it != doc.end() && it->is_array())
+    {
+        bool has_int = false;
+        for (auto const& el : *it)
+        {
+            has_int = has_int || el.is_number();
+        }
+        if (has_int)
+        {
+            nlohmann::json converted = nlohmann::json::array();
+            for (auto const& el : *it)
+            {
+                if (el.is_number())
+                {
+                    auto const code = el.get<std::int64_t>();
+                    if (code == 0)
+                    {
+                        converted.push_back("utp");
+                    }
+                    else if (code == 1)
+                    {
+                        converted.push_back("tcp");
+                    }
+                }
+                else if (el.is_string())
+                {
+                    converted.push_back(el.get<std::string>());
+                }
+            }
+            *it = std::move(converted);
+        }
+    }
+    // peer-socket-diffserv: upstream writes a name ("le", "ef", ...).
+    if (auto it = doc.find("peer-socket-diffserv"); it != doc.end() && it->is_string())
+    {
+        static const std::pair<char const*, int> kDiffServ[] = {
+            { "cs0", 0x00 }, { "le", 0x04 }, { "cs1", 0x20 }, { "af11", 0x28 },
+            { "af12", 0x30 }, { "af13", 0x38 }, { "cs2", 0x40 }, { "af21", 0x48 },
+            { "af22", 0x50 }, { "af23", 0x58 }, { "cs3", 0x60 }, { "af31", 0x68 },
+            { "af32", 0x70 }, { "af33", 0x78 }, { "cs4", 0x80 }, { "af41", 0x88 },
+            { "af42", 0x90 }, { "af43", 0x98 }, { "cs5", 0xa0 }, { "ef", 0xb8 },
+            { "cs6", 0xc0 }, { "cs7", 0xe0 }, { "routine", 0x00 }, { "lowcost", 0x02 },
+            { "mincost", 0x02 }, { "reliable", 0x04 }, { "throughput", 0x08 },
+            { "lowdelay", 0x10 },
+        };
+        auto const name = it->get<std::string>();
+        for (auto const& [key, value] : kDiffServ)
+        {
+            if (name == key)
+            {
+                *it = value;
+                break;
+            }
+        }
+    }
+    // rpc-socket-mode as an octal string ("0750") -> int, so the
+    // plain take_uint below picks it up.
+    if (auto it = doc.find("rpc-socket-mode"); it != doc.end() && it->is_string())
+    {
+        auto const text = it->get<std::string>();
+        bool octal = !text.empty();
+        for (auto const ch : text)
+        {
+            octal = octal && ch >= '0' && ch <= '7';
+        }
+        if (octal)
+        {
+            std::uint64_t value = 0;
+            auto const result = std::from_chars(text.data(), text.data() + text.size(), value, 8);
+            if (result.ec == std::errc() && result.ptr == text.data() + text.size())
+            {
+                *it = value;
+            }
+        }
+    }
+}
+
+// String enum forms -> upstream int forms, for to_json().
+int preallocation_code(std::string const& value)
+{
+    if (value == "full")
+    {
+        return 2;
+    }
+    if (value == "sparse")
+    {
+        return 1;
+    }
+    return 0; // "none" / "off" / anything else
+}
+
+int message_level_code(std::string const& value)
+{
+    static const std::pair<char const*, int> kLevels[] = {
+        { "off", 0 }, { "critical", 1 }, { "error", 2 }, { "warn", 3 },
+        { "info", 4 }, { "debug", 5 }, { "trace", 6 },
+    };
+    for (auto const& [name, code] : kLevels)
+    {
+        if (value == name)
+        {
+            return code;
+        }
+    }
+    return 4; // info
+}
+
 } // namespace
 
-void Settings::load_from_json(nlohmann::json const& doc)
+void Settings::load_from_json(nlohmann::json const& doc_in)
 {
-    if (!doc.is_object())
+    if (!doc_in.is_object())
     {
         throw std::runtime_error("settings.json: top level is not an object");
     }
+    // Mutable copy: normalize upstream spellings (snake_case keys,
+    // legacy Tr4 names, int enum forms) into the internal forms.
+    nlohmann::json doc = doc_in;
+    normalize_upstream_forms(doc);
 
     // Session settings (booleans).
     take_bool(doc, "announce-ip-enabled", announce_ip_enabled);
@@ -194,9 +393,14 @@ void Settings::load_from_json(nlohmann::json const& doc)
     // Upstream / the GUI spell it "cache-size-mb"; older files may
     // carry "cache-size-mib". The -mb spelling wins when both are
     // present (it is the one users actually edit).
-    if (auto const mb = doc.find("cache-size-mb"); mb != doc.end() && mb->is_number_unsigned())
+    if (auto const mb = doc.find("cache-size-mb"); mb != doc.end()
+        && (mb->is_number_integer() || mb->is_number_unsigned()))
     {
-        cache_size_mib = static_cast<std::uint32_t>(mb->get<std::uint64_t>());
+        auto const value = mb->get<std::int64_t>();
+        if (value >= 0)
+        {
+            cache_size_mib = static_cast<std::uint32_t>(value);
+        }
     }
     else
     {
@@ -272,7 +476,7 @@ void Settings::load_from_json(nlohmann::json const& doc)
     take_string(doc, "rpc-url", rpc_url);
     take_string(doc, "rpc-username", rpc_username);
     take_string(doc, "rpc-whitelist", rpc_whitelist);
-    take_uint(doc, "rpc-socket-mode", rpc_socket_mode);
+    take_octal_mode(doc, "rpc-socket-mode", rpc_socket_mode);
     take_uint(doc, "rpc-port", rpc_port);
 
     // Keep anything we do not know, verbatim.
@@ -313,8 +517,11 @@ nlohmann::json Settings::to_json() const
     set("incomplete-dir-enabled", incomplete_dir_enabled);
     set("ip-endpoints-ipv4", ip_endpoints_ipv4);
     set("ip-endpoints-ipv6", ip_endpoints_ipv6);
+    set("ip_endpoints_ipv4", ip_endpoints_ipv4);
+    set("ip_endpoints_ipv6", ip_endpoints_ipv6);
     set("lpd-enabled", lpd_enabled);
-    set("message-level", message_level);
+    // Upstream writes message-level as an int (0=off .. 6=trace).
+    set("message-level", message_level_code(message_level));
     set("peer-congestion-algorithm", peer_congestion_algorithm);
     set("peer-limit-global", peer_limit_global);
     set("peer-limit-per-torrent", peer_limit_per_torrent);
@@ -323,22 +530,33 @@ nlohmann::json Settings::to_json() const
     set("peer-port-random-low", peer_port_random_low);
     set("peer-port-random-on-start", peer_port_random_on_start);
     set("peer-socket-diffserv", peer_socket_diffserv);
+    set("peer_socket_diffserv", peer_socket_diffserv);
     set("pex-enabled", pex_enabled);
     set("port-forwarding-enabled", port_forwarding_enabled);
-    set("preallocation", preallocation);
-    set("preferred-transports", preferred_transports);
+    // Upstream writes preallocation and preferred-transports as ints
+    // (0=none,1=sparse,2=full; 0=utp,1=tcp).
+    set("preallocation", preallocation_code(preallocation));
+    auto const transport_codes_out = transport_codes(preferred_transports);
+    set("preferred-transports", transport_codes_out);
+    set("preferred_transports", transport_codes_out);
     if (proxy_url.has_value())
     {
         set("proxy-url", *proxy_url);
+        set("proxy_url", *proxy_url);
     }
     else
     {
         set("proxy-url", nullptr);
+        set("proxy_url", nullptr);
     }
     set("queue-stalled-enabled", queue_stalled_enabled);
     set("queue-stalled-minutes", queue_stalled_minutes);
     set("seed-ratio-limit", seed_ratio_limit);
     set("seed-ratio-limited", ratio_limit_enabled);
+    set("seed_ratio_limit", seed_ratio_limit);
+    set("seed_ratio_limited", ratio_limit_enabled);
+    set("ratio-limit", seed_ratio_limit);
+    set("ratio-limit-enabled", ratio_limit_enabled);
     set("rename-partial-files", rename_partial_files);
     set("reqq", reqq);
     set("scrape-paused-torrents-enabled", scrape_paused_torrents_enabled);
@@ -348,9 +566,12 @@ nlohmann::json Settings::to_json() const
     set("script-torrent-done-filename", script_torrent_done_filename);
     set("script-torrent-done-seeding-enabled", script_torrent_done_seeding_enabled);
     set("script-torrent-done-seeding-filename", script_torrent_done_seeding_filename);
+    set("script_torrent_done_seeding_enabled", script_torrent_done_seeding_enabled);
+    set("script_torrent_done_seeding_filename", script_torrent_done_seeding_filename);
     set("seed-queue-enabled", seed_queue_enabled);
     set("seed-queue-size", seed_queue_size);
     set("sequential-download", sequential_download);
+    set("sequential_download", sequential_download);
     set("sleep-per-seconds-during-verify", sleep_per_seconds_during_verify);
     set("speed-limit-down", speed_limit_down);
     set("speed-limit-down-enabled", speed_limit_down_enabled);
@@ -360,6 +581,7 @@ nlohmann::json Settings::to_json() const
     set("tcp-enabled", tcp_enabled);
     set("torrent-added-verify-mode", torrent_added_verify_mode);
     set("torrent-complete-verify-enabled", torrent_complete_verify_enabled);
+    set("torrent_complete_verify_enabled", torrent_complete_verify_enabled);
     set("trash-original-torrent-files", trash_original_torrent_files);
     set("umask", umask);
     set("upload-slots-per-torrent", upload_slots_per_torrent);
@@ -368,7 +590,9 @@ nlohmann::json Settings::to_json() const
     set("alt-speed-down", alt_speed_down);
     set("alt-speed-enabled", alt_speed_enabled);
     set("alt-speed-time-begin", alt_speed_time_begin);
-    set("alt-speed-time-day", alt_speed_time_day);
+    // Upstream writes alt-speed-time-day as a TR_SCHED_* bitmask.
+    set("alt-speed-time-day", sched_day_mask(alt_speed_time_day));
+    set("alt_speed_time_day", sched_day_mask(alt_speed_time_day));
     set("alt-speed-time-enabled", alt_speed_time_enabled);
     set("alt-speed-time-end", alt_speed_time_end);
     set("alt-speed-up", alt_speed_up);
@@ -383,6 +607,7 @@ nlohmann::json Settings::to_json() const
     set("rpc-port", rpc_port);
     set("rpc-password", rpc_password);
     set("rpc-socket-mode", rpc_socket_mode);
+    set("rpc_socket_mode", rpc_socket_mode);
     set("rpc-url", rpc_url);
     set("rpc-username", rpc_username);
     set("rpc-whitelist", rpc_whitelist);

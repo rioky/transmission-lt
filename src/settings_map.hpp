@@ -77,11 +77,13 @@
 //     convention for share_ratio_limit / seed_time_*_limit).
 //   * Encryption "tolerated": outgoing pe_disabled / incoming
 //     pe_enabled is an approximation of Transmission's
-//     plain-preferred semantics.
-//   * reqq -> max_out_request_queue only; max_allowed_in_request_queue
-//     (incoming requests from a peer) is left at its default.
-//   * proxy https is treated as http; socks5h maps to socks5 plus
-//     proxy_hostnames; missing ports default to 80/443/1080.
+//     plain-preferred semantics. "allowed" and "preferred" collapse
+//     (both pe_enabled): libtorrent has no plain-first vs
+//     encrypted-first ordering.
+//   * reqq -> max_out_request_queue and max_allowed_in_request_queue.
+//   * proxy https is treated as http; socks5 resolves hostnames
+//     locally, socks5h via the proxy; missing ports default to
+//     80/443/1080.
 //   * A bind address is applied to both listen_interfaces and
 //     outgoing_interfaces (Transmission's bind-address affects
 //     both listen and outgoing sockets).

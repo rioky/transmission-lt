@@ -455,8 +455,83 @@ void take_string_vector(nlohmann::json const& args, char const* key,
 // upstream. Numbers are ints except seed-ratio-limit (double);
 // speeds are KiB/s. The caller propagates the result to the
 // TorrentStore / Engine and saves it.
-void apply_session_set(Settings& settings, nlohmann::json const& args)
+void apply_session_set(Settings& settings, nlohmann::json args)
 {
+    // Accept snake_case and camelCase spellings too (upstream's
+    // session-set takes all of them): normalize every key to
+    // hyphenated form before the take_* calls.
+    for (auto it = args.begin(); it != args.end(); ++it)
+    {
+        std::string kebab;
+        for (char ch : it.key())
+        {
+            if (ch == '_')
+            {
+                kebab += '-';
+                continue;
+            }
+            if (std::isupper(static_cast<unsigned char>(ch)))
+            {
+                kebab += '-';
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            kebab += ch;
+        }
+        if (kebab != it.key() && args.find(kebab) == args.end())
+        {
+            args[kebab] = it.value();
+        }
+    }
+    // int spellings upstream also accepts: alt-speed-time-day as a
+    // TR_SCHED_* bitmask, preferred-transports as [0=utp, 1=tcp],
+    // encryption as [0=allowed, 1=preferred, 2=required].
+    if (auto it = args.find("alt-speed-time-day"); it != args.end()
+        && (it->is_number_integer() || it->is_number_unsigned()))
+    {
+        *it = sched_day_name(static_cast<int>(it->get<std::int64_t>()));
+    }
+    if (auto it = args.find("preferred-transports"); it != args.end() && it->is_array())
+    {
+        bool has_int = false;
+        for (auto const& el : *it)
+        {
+            has_int = has_int || el.is_number();
+        }
+        if (has_int)
+        {
+            nlohmann::json converted = nlohmann::json::array();
+            for (auto const& el : *it)
+            {
+                if (el.is_number())
+                {
+                    auto const code = el.get<std::int64_t>();
+                    if (code == 0)
+                    {
+                        converted.push_back("utp");
+                    }
+                    else if (code == 1)
+                    {
+                        converted.push_back("tcp");
+                    }
+                }
+                else if (el.is_string())
+                {
+                    converted.push_back(el.get<std::string>());
+                }
+            }
+            *it = std::move(converted);
+        }
+    }
+    if (auto it = args.find("encryption"); it != args.end()
+        && (it->is_number_integer() || it->is_number_unsigned()))
+    {
+        static constexpr char const* names[] = { "allowed", "preferred", "required" };
+        auto const value = it->get<std::int64_t>();
+        if (value >= 0 && value < 3)
+        {
+            *it = names[value];
+        }
+    }
     // Booleans.
     take_bool(args, "announce-ip-enabled", settings.announce_ip_enabled);
     take_bool(args, "blocklist-enabled", settings.blocklist_enabled);
@@ -495,11 +570,16 @@ void apply_session_set(Settings& settings, nlohmann::json const& args)
 
     // Numbers.
     take_double(args, "seed-ratio-limit", settings.seed_ratio_limit);
+    take_double(args, "ratio-limit", settings.seed_ratio_limit); // legacy Tr4 name
+    take_bool(args, "ratio-limit-enabled", settings.ratio_limit_enabled);
     take_uint(args, "cache-size-mib", settings.cache_size_mib);
     take_uint(args, "cache-size-mb", settings.cache_size_mib); // GUI spelling alias
     take_uint(args, "download-queue-size", settings.download_queue_size);
     take_uint(args, "peer-limit-global", settings.peer_limit_global);
     take_uint(args, "peer-limit-per-torrent", settings.peer_limit_per_torrent);
+    // Upstream's peer limits are uint16_t.
+    settings.peer_limit_global = std::min<std::uint32_t>(settings.peer_limit_global, 65535);
+    settings.peer_limit_per_torrent = std::min<std::uint32_t>(settings.peer_limit_per_torrent, 65535);
     take_uint(args, "queue-stalled-minutes", settings.queue_stalled_minutes);
     take_uint(args, "reqq", settings.reqq);
     take_uint(args, "seed-queue-size", settings.seed_queue_size);

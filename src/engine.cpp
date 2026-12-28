@@ -59,6 +59,7 @@ Engine::Engine(Settings const& settings)
     {
         settings_.peer_port = picked;
         picked_port = true;
+        random_port_active_ = true;
     }
     // The settings_pack carries listen_interfaces (peer_port + bind
     // addresses, via settings_map), so the session opens its listen
@@ -127,20 +128,38 @@ void Engine::stop()
 
 void Engine::apply_settings(Settings const& settings)
 {
-    settings_ = settings;
-    // Re-pick when peer_port_random_on_start (as in the ctor), and
-    // keep the picked port in settings_.peer_port. Clear the flag
-    // only for the pack build, so build_listen_interfaces() uses
-    // the picked port instead of 0; an unpicked (invalid range)
+    // peer_port_random_on_start picks once, when the flag turns on
+    // (daemon start or a session-set enabling it), and the picked
+    // port is kept in settings_.peer_port; later applies reuse it
+    // instead of re-rolling on every unrelated session-set. Clear
+    // the flag only for the pack build, so build_listen_interfaces()
+    // uses the picked port instead of 0; an unpicked (invalid range)
     // setting still yields 0.
-    bool picked_port = false;
-    if (auto const picked = pick_random_port(settings_); picked != 0)
+    std::uint16_t const picked_port = random_port_active_ ? settings_.peer_port : 0;
+    settings_ = settings;
+#if !defined(_WIN32)
+    // umask has no libtorrent equivalent: apply it process-wide on
+    // every settings change too, not just at construction.
+    ::umask(static_cast<mode_t>(settings_.umask));
+#endif
+    if (settings_.peer_port_random_on_start && picked_port != 0)
     {
-        settings_.peer_port = picked;
-        picked_port = true;
+        settings_.peer_port = picked_port;
+    }
+    else if (settings_.peer_port_random_on_start)
+    {
+        if (auto const picked = pick_random_port(settings_); picked != 0)
+        {
+            settings_.peer_port = picked;
+            random_port_active_ = true;
+        }
+    }
+    else
+    {
+        random_port_active_ = false;
     }
     auto pack_settings = settings_;
-    if (picked_port)
+    if (random_port_active_)
     {
         pack_settings.peer_port_random_on_start = false;
     }

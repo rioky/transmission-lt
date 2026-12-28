@@ -292,7 +292,8 @@ bool parse_proxy_url(std::string_view url, ParsedProxy& out)
         out.type = has_userinfo && !username.empty()
             ? static_cast<int>(libtorrent::settings_pack::socks5_pw)
             : static_cast<int>(libtorrent::settings_pack::socks5);
-        out.hostnames_via_proxy = true;
+        // socks5 resolves hostnames locally; socks5h asks the proxy.
+        out.hostnames_via_proxy = scheme == "socks5h";
         default_port = 1080;
     }
     else if (scheme == "http" || scheme == "https")
@@ -453,9 +454,10 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
     // effect when the pack is applied; changing it on a live session
     // re-opens the sockets.
     pack.set_str(libtorrent::settings_pack::listen_interfaces, build_listen_interfaces(settings));
-    if (!settings.bind_address_ipv4.empty() || !settings.bind_address_ipv6.empty())
+    // Pin outgoing TCP connections to the same addresses. Always set
+    // (empty when both binds are empty) so un-setting both bind
+    // addresses clears a previous pinning instead of leaving it.
     {
-        // Pin outgoing TCP connections to the same addresses.
         std::string outgoing;
         for (auto const* address : { &settings.bind_address_ipv4, &settings.bind_address_ipv6 })
         {
@@ -511,7 +513,14 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
         pack.set_int(libtorrent::settings_pack::out_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_forced));
         pack.set_int(libtorrent::settings_pack::in_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_forced));
     }
-    else if (settings.encryption == "tolerated" || settings.encryption == "allowed")
+    else if (settings.encryption == "allowed")
+    {
+        // Plain first, encrypted fallback (both directions accepted);
+        // distinct from "tolerated", which is plain-only outgoing.
+        pack.set_int(libtorrent::settings_pack::out_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_enabled));
+        pack.set_int(libtorrent::settings_pack::in_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_enabled));
+    }
+    else if (settings.encryption == "tolerated")
     {
         pack.set_int(libtorrent::settings_pack::out_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_disabled));
         pack.set_int(libtorrent::settings_pack::in_enc_policy, static_cast<int>(libtorrent::settings_pack::pe_enabled));
@@ -528,6 +537,7 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
     // Session-wide cap only; per-torrent caps are set per torrent.
     pack.set_int(libtorrent::settings_pack::connections_limit, clamp_int(static_cast<std::int64_t>(settings.peer_limit_global)));
     pack.set_int(libtorrent::settings_pack::max_out_request_queue, clamp_int(static_cast<std::int64_t>(settings.reqq)));
+    pack.set_int(libtorrent::settings_pack::max_allowed_in_request_queue, clamp_int(static_cast<std::int64_t>(settings.reqq)));
     pack.set_int(libtorrent::settings_pack::peer_dscp, clamp_int(static_cast<std::int64_t>(settings.peer_socket_diffserv)));
 
     // --- seed ratio ---------------------------------------------------------
@@ -548,11 +558,9 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
     // default (ABI 1) build; newer ABIs auto-size the cache and the
     // enum is a deprecated placeholder there. 1 MiB == 64 blocks.
 #if defined(TORRENT_ABI_VERSION) && (TORRENT_ABI_VERSION == 1)
-    if (settings.cache_size_mib > 0)
-    {
-        pack.set_int(libtorrent::settings_pack::cache_size,
-            clamp_int(static_cast<std::int64_t>(settings.cache_size_mib) * 64));
-    }
+    // Always set (0 included) so a lowered value clears a stale one.
+    pack.set_int(libtorrent::settings_pack::cache_size,
+        clamp_int(static_cast<std::int64_t>(settings.cache_size_mib) * 64));
 #endif
 
     // --- verify pacing -----------------------------------------------------
