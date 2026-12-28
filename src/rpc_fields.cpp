@@ -1238,7 +1238,7 @@ nlohmann::json session_get_json(
     // B/s rates). umask is returned as the stored integer (decimal
     // rendering of the usual octal value, as in settings.json).
     std::vector<Entry> entries;
-    entries.push_back({"version", std::string{"transmission-lt 0.1.8"}, {}});
+    entries.push_back({"version", std::string{"transmission-lt 0.1.9"}, {}});
     entries.push_back({"rpc-version", 19, {}});
     entries.push_back({"rpc-version-minimum", 14,
                        {"minimum-rpc-version", "min-rpc-version"}});
@@ -1269,7 +1269,7 @@ nlohmann::json session_get_json(
     // Upstream reports preferred-transports as int codes
     // (0=utp, 1=tcp), not strings.
     entries.push_back({"preferred-transports",
-                       nlohmann::json{ transport_codes(settings.preferred_transports) }, {}});
+                       nlohmann::json(transport_codes(settings.preferred_transports)), {}});
     entries.push_back({"proxy-url", settings.proxy_url ? nlohmann::json(*settings.proxy_url)
                                                        : nlohmann::json(nullptr),
                        {}});

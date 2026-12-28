@@ -1530,6 +1530,57 @@ void test_m17()
     std::cout << "m17 OK\n";
 }
 
+void test_m25()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m25-cfg";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m25-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    assert(port > 0);
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+
+    // session-get reports preferred-transports as a flat int array
+    // and alt-speed-time-day as a TR_SCHED_* bitmask.
+    auto got = rpc_call(port, session_id, "session-get",
+                        {{"fields", nlohmann::json::array(
+                            {"preferred-transports", "alt-speed-time-day", "seed-ratio-limit"})}});
+    assert(got["preferred-transports"] == nlohmann::json::array({0, 1}));
+    assert(got["alt-speed-time-day"] == 127);
+    assert(got["seed-ratio-limit"] == 2.0);
+
+    // session-set accepts camelCase / snake_case and int forms.
+    rpc_call(port, session_id, "session-set",
+             {{"seedRatioLimit", 2.5},
+              {"alt_speed_time_day", 62},
+              {"preferred_transports", nlohmann::json::array({1})}});
+    got = rpc_call(port, session_id, "session-get",
+                   {{"fields", nlohmann::json::array(
+                       {"preferred-transports", "alt-speed-time-day", "seed-ratio-limit"})}});
+    assert(got["preferred-transports"] == nlohmann::json::array({1}));
+    assert(got["alt-speed-time-day"] == 62);
+    assert(got["seed-ratio-limit"] == 2.5);
+
+    server.stop();
+    engine.stop();
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m25 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -1558,6 +1609,7 @@ int main()
     test_m9();
     test_m16();
     test_m17();
+    test_m25();
 #if defined(_WIN32)
     WSACleanup();
 #endif
