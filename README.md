@@ -1,130 +1,82 @@
 # transmission-lt
 
-Transmission-compatible RPC server on libtorrent-rasterbar.
+**Experimental** Transmission-compatible daemon built on
+[libtorrent-rasterbar](https://github.com/arvidn/libtorrent).
 
-Goal: a cross-platform daemon with the same `settings.json` format and
-RPC protocol (Transmission 4.x, rpc-version 19) as upstream
-Transmission, but with libtorrent's multithreaded core (IO threads,
-disk-job pool, DHT, µTP, webseeds) instead of a single libevent loop.
+## What is it
 
-GUI (Qt/Gtk/web) comes last; the daemon + RPC are the product.
+Transmission's own core (`libtransmission`) runs on a single libevent
+loop. `transmission-lt` keeps the daemon and RPC surface of Transmission
+but swaps the engine for libtorrent-rasterbar: a multithreaded core with
+separate IO threads and a disk-job pool, plus DHT, µTP, PEX and
+webseeds. The idea is to see how far the same protocol and config files
+get on a different engine — the daemon + RPC are the product, a GUI
+(Qt/Gtk/web) comes last.
 
-## Status
+It is a drop-in replacement at the file level:
 
-- **M0 — scaffold + settings.** CMake (C++20), `settings.json` load/save
-  with upstream defaults, unknown keys preserved, `--print-settings`.
-  Verified with MSVC and MinGW/clang (Windows); code is plain
-  std + nlohmann/json, so GCC on Linux should build unchanged.
-- **M1 — libtorrent session.** FetchContent: libtorrent 2.0.16 +
-  Boost 1.88 + OpenSSL 3.5.10 (MinGW/Windows; system deps used when
-  available). `Engine` wraps `libtorrent::session` with an alert
-  thread; `settings_map` maps `settings.json` onto
-  `libtorrent::settings_pack` (verified against 2.0 headers).
-  `docs/rpc-parity.md` inventories all 24 RPC methods and the
-  `torrent-get` / `session-get` fields. Tests pass with MinGW/clang
-  and `ENABLE_LIBTORRENT=OFF` (MSVC).
-- **M2 — HTTP RPC server.** Raw-socket `HttpServer` (Winsock/POSIX, one
-  request per connection), `RpcServer` with the session-id 409
-  handshake, optional Basic auth, all 24 methods, and `TorrentStore`
-  assigning sequential ids from 1 (default save path = explicit,
-  else `incomplete_dir` when enabled, else `download_dir`).
-  `session-set` writes through to `settings.json`. The `transmission-lt`
-  daemon serves until SIGINT/SIGTERM, then saves settings.
-  Verified: 4/4 ctest pass with MinGW/clang (loopback-only tests).
-  Simplifications: `recently-active` returns all torrents,
-  `torrent-set` covers 6 key groups, `blocklist-*` placeholders,
-  `session-stats` counters zeroed, no host-whitelist / anti-brute-force
-  enforcement, `port-test` is 8.8.8.8:53 reachability.
-- **M3 — full torrent-set, queues, nested torrent-get.** `torrent-set`
-  covers bandwidth priority, file priorities/wanted (array + legacy
-  maps), rate limits, seed ratio/idle, group, honors-session-limits,
-  sequential download and tracker list/add/remove/replace.
-  Own download/seed queues drive `queue_position` and status 3/5,
-  `queue-move-*` and `torrent-start-now`. Nested `files`,
-  `file_stats`, `peers`, `trackers` and `tracker_stats` are real
-  (from `file_progress()` / `get_file_priorities()` /
-  `get_peer_info()` / `handle.trackers()` in libtorrent 2.0.16).
-  `torrent-reannounce` and `torrent-rename-path` work; `session-stats`
-  reports session counters, `files_added` and `seconds_active`.
-  Simplifications: ratio/idle limits are stored but not yet enforced
-  by a sweep, blocklist loading and resume persistence are still
-  placeholders, and `tracker_stats` last/next scrape times reuse the
-  announce state (no separate scrape timer in 2.0.16).
-- **M3.1 - `torrent-add` shape + Linux.** `torrent-add` now returns the
-   upstream object `{"torrent-added": {"hashString", "id", "name"}}`
-   (and `torrent-duplicate` likewise) instead of a bare `bool`; verified
-   against Transmission 4.1.4 on the live daemon. Builds and passes
-   4/4 ctest with GCC 16 on Arch (system OpenSSL, no MinGW OpenSSL
-   fetch), plus a live loopback smoke test (add / torrent-set /
-   session-stats / remove).
-- **M4 - limits sweep, resume, blocklist.** A 15 s sweep pauses
-   seeding torrents past their effective seed ratio / idle time
-   (modes 0 session / 1 global / 2 per-torrent) and demotes
-   stalled queued torrents to the end of their queue. Resume
-   persists via libtorrent `*.resume` files plus a `torrents.json`
-   sidecar (own state, paused flag) in `<config>/resume`, restored
-   on startup. Blocklist loads from a file / `http://` URL into
-   `session::set_ip_filter()`; `blocklist-size`/`-update` are real.
-   Status 1 (check wait) mapped from `queued_for_checking`.
-   Still approximate: no separate scrape timer (M5 estimates it).
-- **M5 - queue slots, tracker last-times.** `refresh_queue_activation()`
-   resumes torrents inside the download/seed queue limits and pauses
-   the rest after every queue mutation, so promotion is real; finished
-   torrents move to the seed queue in the sweep. `tracker_stats`
-   last_* / peer counts come from libtorrent alerts (announce_infohash
-   has no such fields in 2.0.16).
-- **M6 - blocklist HTTPS, cumulative stats.** `fetch_url()` does
-   HTTP/1.0 GET over plain sockets or OpenSSL TLS (peer verification,
-   SNI, 10 s timeout) for `blocklist-update`. `session-stats`
-   `cumulative_stats` = current session totals + a `stats.json` base
-   folded in at `save_resume_all()` (previous sessions' bytes,
-   files_added, seconds_active, session_count).
-- **M7 - wire shapes.** JSON-RPC 2.0 responses (result = arguments
-   object, notifications -> HTTP 204), batch request arrays, and
-   `torrent-get` `format:"table"`. `session-get` takes a `fields`
-   filter and reports `config-dir` / `session-id` /
-   `download-dir-free-space` / `units`; `active-torrent-count` is
-   the non-paused count.
-- **M8 - add/set completeness.** `torrent-add` honours
-   `start-added-torrents`, `peer-limit`, `bandwidth-priority`,
-   `sequential-download[-from-piece]`, `files-wanted/unwanted`,
-   `priority_*`, and plain `.torrent` files; `default-trackers`
-   are appended. `torrent-set` takes `queue-position` and
-   `sequential-download-from-piece`. `script_torrent_*` run on
-   add / finish / seeding (TR_TORRENT_* env); incomplete-dir
-   torrents move to `download-dir` on completion. New
-   `torrent-get` fields: `edit_date`, `start_date`, `source`,
-   `torrent_file`, `sequential_download_from_piece`, `pieces`.
-- **M9 - groups, alt schedule, close.** Real bandwidth groups
-   (`group-get`/`group-set`, persisted in `groups.json`, limits
-   applied to members); the alt-speed schedule toggles session
-   rate limits in the sweep; `session-close` stops the daemon.
-- **M10 - rpc-url prefix, SHA1 password.** `rpc-url` is treated as
-   an upstream prefix (both `/transmission/` and `/transmission/rpc`
-   accepted); `rpc-password` compares as a SHA1 hex digest when it
-   is 40 hex chars, else verbatim.
-- **M11 - legacy resume restore.** Startup also reads upstream
-   Transmission `resume/*.resume` + `torrents/*.torrent` (including
-   the sibling `transmission-daemon` config), so a shared config
-   dir needs no import pass.
-- **M12 - tracker_stats legacy keys.** `lastAnnounce*`/`lastScrape*`
-   aliases alongside `announce_last_*`/`scrape_last_*` (upstream
-   `rpcimpl.cc` uses only the legacy camelCase keys).
-- **M13 - shared config dir.** The Arch user service uses
-   `~/.config/transmission-daemon` for both daemons, with
-   `Conflicts=transmission-daemon.service` so they never run at once.
-- **M14 - files after restore, slimmer tracker_stats.** `info` is
-   queried via `handle.torrent_file()` and `.torrent` files are
-   reloaded on restore, so `files`/`file_stats` are populated
-   immediately; `tracker_stats` emits snake_case + legacy only.
-- **M15 - one resume format.** `save_resume_data_alert` is written
-   as an upstream Transmission `.resume` (bencode: destination,
-   files, `progress` `blocks` 16 KiB bitfield + `pieces`, `dnd` /
-   `priority`, limits, ratio/idle, paused, totals), lower-case hex
-   file names, and `.torrent` copies mirrored into `torrents/`.
-   Verified on ai-cuda: lt -> upstream and upstream -> lt on the
-   same copied config, 1816 torrents, 227 complete, 0 pct
-   mismatches either way.
+- `settings.json` — the same format and keys as upstream Transmission
+  (~70 keys; missing keys keep upstream defaults, unknown keys survive
+  a load/save round-trip).
+- `resume/*.resume` and `torrents/*.torrent` — written in the upstream
+  bencode format, so the two daemons share one config dir.
+- RPC — Transmission 4.x, `rpc-version` 19, legacy and JSON-RPC 2.0
+  dialects, all 24 methods. Any client that talks to upstream works
+  unchanged (tested with `transgui-fyne` and the original
+  transmission-qt/gtk).
+
+Switching daemons is just stopping one and starting the other: the
+second one reads the same `resume/` and continues without re-checking.
+
+## Done
+
+- **Engine.** C++20, libtorrent 2.0.16 via FetchContent (Boost 1.88,
+  OpenSSL 3.5.10 on Windows/MinGW; system deps when available).
+  `Engine` wraps `libtorrent::session` with an alert thread;
+  `settings_map` maps `settings.json` onto `settings_pack`.
+- **RPC.** Raw-socket HTTP server, `X-Transmission-Session-Id` 409
+  handshake, Basic auth (SHA1-digest passwords), `rpc-url` prefix
+  handling, JSON-RPC 2.0 + legacy dialect, batch requests,
+  `torrent-get` `format:"table"`, `session-get` `fields` filter.
+  Field inventory: `docs/rpc-parity.md` (81 `torrent-get`, 62
+  `session-get`, 52 `session-set` fields).
+- **Queues and limits.** Own download/seed queues drive
+  `queue_position` and statuses 3/5 (`queue-move-*`,
+  `torrent-start-now`); a 15 s sweep enforces seed ratio / idle limits
+  (session / global / per-torrent modes). Bandwidth groups, alt-speed
+  schedule, `script_torrent_*`, `default-trackers`, incomplete-dir
+  move on completion.
+- **Resume and config.** One Transmission-format `resume/` (including
+  the 16 KiB `blocks` bitfield), `.torrent` copies mirrored into
+  `torrents/`, legacy upstream resumes restored on first start, and
+  cumulative `session-stats` folded across restarts via `stats.json`.
+  Blocklist loads from file or HTTP/HTTPS into `ip_filter`.
+- **Verification.** 4/4 ctest on GCC (Arch Linux) and MinGW/clang
+  (Windows), loopback-only tests, plus a live round-trip on a real
+  config: lt → upstream and upstream → lt, 1816 torrents, 227
+  complete, 0 percent mismatches either way.
+- **Packaging.** Arch `PKGBUILD` + user systemd service
+  (`packaging/arch/`): shared `~/.config/transmission-daemon` config
+  dir, `Conflicts=transmission-daemon.service` so both daemons never
+  run at once. Releases are tagged (`v0.1.4` is current).
+
+## TODO / known approximations
+
+- **GUI last.** Qt/Gtk/web front-ends on top of the RPC daemon.
+- **Packaging.** Arch only so far: Windows installer, `.deb`/`.rpm`,
+  macOS.
+- **Small RPC gaps.** `recently-active` returns all torrents (no
+  removed list yet); `port-test` probes 8.8.8.8:53 instead of a real
+  NAT echo; `rpc-host-whitelist` / `anti-brute-force` are stored but
+  not yet enforced; `peer-port` from `session-set` needs a restart.
+  `torrent-add` `filename` takes a local file or a magnet, not an
+  `http://` URL.
+- **Approximate fields** where libtorrent has no direct equivalent:
+  `metadata_percent_complete` is binary (0.0/1.0 for magnets),
+  `error`/`error_string`, `eta_idle`, some `peers_from` sources and
+  `webseeds_ex` rates.
+- **Performance tuning** for very large libraries (thousands of
+  torrents): `trackerStats` payload is still the heaviest field.
 
 ## Build
 
@@ -144,10 +96,12 @@ cmake --build build-mingw --parallel
 ctest --test-dir build-mingw --output-on-failure
 ```
 
+Settings-only build (no libtorrent): `-DENABLE_LIBTORRENT=OFF`.
+
 ## Settings
 
-`settings.json` lives in the config dir (XDG `~/.config/transmission-daemon`
-on Linux, `%APPDATA%\transmission\daemon` on Windows) and is
-interchangeable with upstream Transmission's file: all ~70 keys are
-read, missing keys keep upstream defaults, unknown keys survive a
-load/save round-trip.
+`settings.json` lives in the config dir (XDG
+`~/.config/transmission-daemon` on Linux, `%APPDATA%\transmission\daemon`
+on Windows) or in the directory given by `--config-dir`. Use the same
+config dir as upstream Transmission to share torrents, resume data and
+settings between the two daemons.
