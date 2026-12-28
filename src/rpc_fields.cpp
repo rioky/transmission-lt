@@ -933,10 +933,20 @@ nlohmann::json torrent_get_json(
                 std::int64_t const next_scrape = (times != nullptr && times->scrape_last > 0)
                     ? times->scrape_last + 1800 : next_announce;
                 put_nested(stats, "next_scrape_time", next_scrape);
+                // Seeder/leecher counts: prefer the scrape, fall
+                // back to the announce probe (TrackerTimes) for
+                // trackers that report complete/incomplete in the
+                // announce response but have no scrape.
+                std::int64_t const seeders = (live != nullptr && live->scrape_complete >= 0)
+                    ? static_cast<std::int64_t>(live->scrape_complete)
+                    : (times != nullptr ? times->announce_seeders : std::int64_t{-1});
+                std::int64_t const leechers = (live != nullptr && live->scrape_incomplete >= 0)
+                    ? static_cast<std::int64_t>(live->scrape_incomplete)
+                    : (times != nullptr ? times->announce_leechers : std::int64_t{-1});
                 put_nested(stats, "download_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_downloaded) : std::int64_t{-1});
-                put_nested(stats, "downloader_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_incomplete) : std::int64_t{-1});
-                put_nested(stats, "seeder_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_complete) : std::int64_t{-1});
-                put_nested(stats, "leecher_count", live != nullptr ? static_cast<std::int64_t>(live->scrape_incomplete) : std::int64_t{-1});
+                put_nested(stats, "downloader_count", leechers);
+                put_nested(stats, "seeder_count", seeders);
+                put_nested(stats, "leecher_count", leechers);
                 put_nested(stats, "is_backup", entry.tier != 0);
                 tracker_stats_json.push_back(std::move(stats));
 

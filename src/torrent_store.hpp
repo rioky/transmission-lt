@@ -148,6 +148,12 @@ struct TrackerTimes
     bool scrape_timed_out = false;
     std::int64_t announce_peer_count = -1;
     std::int64_t scrape_peer_count = -1;
+    // Seeder/leecher counts from a probe announce with compact=0
+    // (announce_counts_sweep): some trackers report complete /
+    // incomplete there but not with compact=1, which libtorrent
+    // hardcodes, and not in a scrape at all (plab.site). -1 = none.
+    std::int64_t announce_seeders = -1;
+    std::int64_t announce_leechers = -1;
 };
 
 // Pure announce aggregation for TrackerTimes (see on_store_alert):
@@ -338,6 +344,13 @@ public:
     // the 15 s sweep drives it explicitly. `now` is steady_clock so
     // tests can drive the interval; the sweep passes the real clock.
     void scrape_all_torrents(std::chrono::steady_clock::time_point now);
+    // Probe HTTP trackers with an announce of our own (compact=0,
+    // fresh peer_id) and record their complete/incomplete counts
+    // in TrackerTimes, so tracker_stats can fall back to them when
+    // the tracker has no scrape. At most one probe per (torrent,
+    // tracker) per 1800 s, capped per sweep so the first cycle over
+    // ~1900 torrents does not block the sweep for minutes.
+    void announce_counts_sweep(std::chrono::steady_clock::time_point now);
     // Resumes queued torrents inside the active slots (first
     // download-queue-size / seed-queue-size, or all when the queue
     // is disabled) and pauses the rest. Called after every queue
@@ -394,6 +407,10 @@ private:
     std::map<int, std::chrono::steady_clock::time_point> last_activity_;
     // Last scrape_all_torrents() request per id (steady_clock).
     std::map<int, std::chrono::steady_clock::time_point> last_scrape_request_;
+    // Last announce_counts_sweep() probe per (id, tracker URL)
+    // (steady_clock), plus the peer_id counter (guarded by mutex_).
+    std::map<std::pair<int, std::string>, std::chrono::steady_clock::time_point> announce_counts_request_;
+    std::uint64_t announce_probe_counter_ = 0;
     std::size_t blocklist_count_ = 0;
     std::int64_t blocklist_updated_ = 0;
     std::atomic<int> pending_resumes_{0};
