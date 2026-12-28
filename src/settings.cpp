@@ -1,7 +1,9 @@
 #include "settings.hpp"
 
+#include <charconv>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -28,6 +30,34 @@ void take_uint(nlohmann::json const& doc, char const* key, Int& dst)
         if (value >= 0)
         {
             dst = static_cast<Int>(value);
+        }
+    }
+}
+
+// umask: a JSON number is the value verbatim, but settings.json also
+// spells it as an octal string (upstream writes "022"), so accept a
+// string of octal digits only -- "022" -> 18. Anything else keeps the
+// current (default) value.
+void take_umask(nlohmann::json const& doc, std::uint32_t& dst)
+{
+    take_uint(doc, "umask", dst);
+    if (auto it = doc.find("umask"); it != doc.end() && it->is_string())
+    {
+        auto const text = it->get<std::string>();
+        bool octal = !text.empty();
+        for (auto const ch : text)
+        {
+            octal = octal && ch >= '0' && ch <= '7';
+        }
+        if (octal)
+        {
+            std::uint64_t value = 0;
+            auto const result = std::from_chars(text.data(), text.data() + text.size(), value, 8);
+            if (result.ec == std::errc() && result.ptr == text.data() + text.size()
+                && value <= std::numeric_limits<std::uint32_t>::max())
+            {
+                dst = static_cast<std::uint32_t>(value);
+            }
         }
     }
 }
@@ -187,7 +217,7 @@ void Settings::load_from_json(nlohmann::json const& doc)
     take_uint(doc, "peer-port-random-low", peer_port_random_low);
     take_uint(doc, "peer-port-random-high", peer_port_random_high);
     take_uint(doc, "peer-socket-diffserv", peer_socket_diffserv);
-    take_uint(doc, "umask", umask);
+    take_umask(doc, umask);
 
     // Session settings (vectors / strings / paths).
     take_string_vector(doc, "preferred-transports", preferred_transports);

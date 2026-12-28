@@ -40,7 +40,7 @@ Status legend:
 | `ip-endpoints-ipv6` | `https://ip6.transmissionbt.com/` | stored | no libtorrent equivalent |
 | `lpd-enabled` | `true` | full | `settings_map` → `enable_lsd` |
 | `message-level` | `info` | full | mapped onto `alert_mask` (off / critical / error / warn / info / trace) |
-| `peer-congestion-algorithm` | `""` | stored | no libtorrent knob |
+| `peer-congestion-algorithm` | `""` | stored | no direct libtorrent 2.0.16 knob (only uTP gain factors) |
 | `peer-limit-global` | 200 | full | `connections_limit` |
 | `peer-limit-per-torrent` | 50 | full | default `set_max_connections()` on add |
 | `peer-port` | 51413 | full | `listen_interfaces`; `session-set` re-applies live |
@@ -57,7 +57,7 @@ Status legend:
 | `queue-stalled-minutes` | 30 | full | sweep threshold |
 | `rename-partial-files` | `true` | stored | no `incomplete_files_ext` in 2.0.16; rename on pause instead |
 | `reqq` | 2000 | full | `max_out_request_queue` |
-| `scrape-paused-torrents-enabled` | `true` | stored | no separate scrape timer |
+| `scrape-paused-torrents-enabled` | `true` | stored | no flag in libtorrent 2.0.16; no separate scrape timer |
 | `seed-queue-enabled` | `false` | full | own seed queue policy |
 | `seed-queue-size` | 10 | full | own seed queue slots |
 | `seed-ratio-limit` | 2.0 | full | sweep (modes 0/1/2) |

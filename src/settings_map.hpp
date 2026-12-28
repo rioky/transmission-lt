@@ -58,8 +58,8 @@
 //     category bitmask, not a verbosity level), umask,
 //     torrent_complete_verify_enabled, torrent_added_verify_mode,
 //     idle_seeding_limit(_enabled), queue_stalled_*,
-//     sleep_per_seconds_during_verify, start_added_torrents,
-//     trash_original_torrent_files, rename_partial_files,
+//     start_added_torrents, trash_original_torrent_files,
+//     rename_partial_files,
 //     scrape_paused_torrents_enabled, script_*, default_trackers.
 //   * All rpc_* / anti_brute_force_* keys: the HTTP server, not the
 //     session. All alt_speed_time_* keys: the engine's schedule.
@@ -68,6 +68,11 @@
 //   * cache_size is gone in TORRENT_ABI_VERSION >= 2 (only a
 //     deprecated_cache_size placeholder), where the disk cache is
 //     auto-sized. It is guarded with TORRENT_ABI_VERSION == 1.
+//   * file_checks_delay_per_block (sleep_per_seconds_during_verify,
+//     milliseconds, verbatim) is likewise gone in
+//     TORRENT_ABI_VERSION >= 2 (only a
+//     deprecated_file_checks_delay_per_block placeholder). It is
+//     guarded with TORRENT_ABI_VERSION == 1.
 //   * share_ratio_limit == -1 meaning "no limit" (the libtorrent
 //     convention for share_ratio_limit / seed_time_*_limit).
 //   * Encryption "tolerated": outgoing pe_disabled / incoming

@@ -226,6 +226,58 @@ std::string trim_copy(std::string value)
     return value;
 }
 
+// True when `value` (already trimmed) looks like an IP literal: only
+// digits and dots for IPv4, or hex digits / colons / dots / '%' for
+// IPv6 (a ':' marks the v6 case). Used to sanity-check the body of
+// an ip-endpoints-* response before trusting it as announce_ip.
+bool looks_like_ip_literal(std::string const& value)
+{
+    if (value.empty())
+    {
+        return false;
+    }
+    if (value.find(':') != std::string::npos)
+    {
+        bool has_hex_digit = false;
+        for (char ch : value)
+        {
+            unsigned char const c = static_cast<unsigned char>(ch);
+            if (std::isxdigit(c) != 0)
+            {
+                has_hex_digit = true;
+            }
+            else if (c == ':' || c == '.' || c == '%')
+            {
+                // separator / embedded IPv4 / zone id
+            }
+            else
+            {
+                return false;
+            }
+        }
+        return has_hex_digit;
+    }
+    bool has_digit = false;
+    bool has_dot = false;
+    for (char ch : value)
+    {
+        unsigned char const c = static_cast<unsigned char>(ch);
+        if (std::isdigit(c) != 0)
+        {
+            has_digit = true;
+        }
+        else if (c == '.')
+        {
+            has_dot = true;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    return has_digit && has_dot;
+}
+
 // Tiered tracker text -> announce_entries: blank lines separate
 // tiers, non-blank lines in order belong to the current tier.
 std::vector<lt::announce_entry> parse_tracker_list(std::string const& tiered)
@@ -376,6 +428,13 @@ void apply_transmission_progress(lt::add_torrent_params& params, lt::torrent_inf
     }
 }
 
+// rename-partial-files: whether a file path already carries the
+// ".part" suffix (exact, case-sensitive, as Transmission writes it).
+bool ends_with_part(std::string const& path)
+{
+    return path.size() >= 5 && path.compare(path.size() - 5, 5, ".part") == 0;
+}
+
 } // namespace
 
 TorrentStore::TorrentStore(Engine& engine, Settings const& settings,
@@ -385,6 +444,48 @@ TorrentStore::TorrentStore(Engine& engine, Settings const& settings,
     , start_time_(std::chrono::steady_clock::now())
     , resume_dir_(std::move(resume_dir))
 {
+    // announce_ip discovery: when enabled but unset, fetch the public
+    // IP from ip_endpoints_ipv4 (falling back to ip_endpoints_ipv6),
+    // try each endpoint in turn, and adopt the first response that
+    // looks like an IP literal. Done here, before engine.start() in
+    // main, so apply_settings() (session_ exists from Engine's
+    // constructor) pushes it into settings_map's announce_ip before
+    // any torrent announces. A failed/invalid fetch just leaves
+    // announce_ip empty.
+    if (settings_.announce_ip_enabled && trim_copy(settings_.announce_ip).empty())
+    {
+        std::vector<std::vector<std::string> const*> const endpoint_lists = {
+            &settings_.ip_endpoints_ipv4, &settings_.ip_endpoints_ipv6};
+        bool found = false;
+        for (auto const* endpoints : endpoint_lists)
+        {
+            for (std::string const& url : *endpoints)
+            {
+                if (url.empty())
+                {
+                    continue;
+                }
+                auto const body = fetch_url(url);
+                if (!body.has_value())
+                {
+                    continue;
+                }
+                std::string const candidate = trim_copy(*body);
+                if (!looks_like_ip_literal(candidate))
+                {
+                    continue;
+                }
+                settings_.announce_ip = candidate;
+                engine_.apply_settings(settings_);
+                found = true;
+                break;
+            }
+            if (found)
+            {
+                break;
+            }
+        }
+    }
     // Resume files and tracker times land via the Engine alert
     // handler; the sweep thread enforces ratio/idle/stalled limits.
     if (!resume_dir_.empty())
@@ -1091,10 +1192,12 @@ void TorrentStore::refresh_queue_activation()
                 if (i < limit)
                 {
                     found->resume();
+                    clear_partial_files(*found);
                 }
                 else
                 {
                     found->pause();
+                    mark_partial_files(*found);
                 }
             }
         }
@@ -1154,6 +1257,153 @@ std::vector<lt::torrent_handle> TorrentStore::all_handles() const
     return result;
 }
 
+bool TorrentStore::rename_partial_files_enabled() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return settings_.rename_partial_files;
+}
+
+void TorrentStore::mark_partial_files(libtorrent::torrent_handle const& handle)
+{
+    if (!rename_partial_files_enabled())
+    {
+        return;
+    }
+    try
+    {
+        auto const info = handle.torrent_file();
+        if (!info)
+        {
+            return; // magnet without metadata yet: no file list
+        }
+        auto const& files = info->files();
+        std::vector<std::int64_t> progress;
+        handle.file_progress(progress);
+        for (int i = 0; i < files.num_files(); ++i)
+        {
+            auto const index = lt::file_index_t(i);
+            if (files.pad_file_at(index)
+                || static_cast<std::size_t>(i) >= progress.size())
+            {
+                continue;
+            }
+            // < 100% only: complete files (and zero-size files, for
+            // which progress == size == 0) keep their plain name.
+            std::int64_t const size = files.file_size(index);
+            if (size <= 0 || progress[static_cast<std::size_t>(i)] >= size)
+            {
+                continue;
+            }
+            std::string const path = files.file_path(index, "");
+            if (path.empty() || ends_with_part(path))
+            {
+                continue;
+            }
+            try
+            {
+                handle.rename_file(index, path + ".part");
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+void TorrentStore::clear_partial_files(libtorrent::torrent_handle const& handle)
+{
+    if (!rename_partial_files_enabled())
+    {
+        return;
+    }
+    try
+    {
+        auto const info = handle.torrent_file();
+        if (!info)
+        {
+            return; // magnet without metadata yet: no file list
+        }
+        auto const& files = info->files();
+        std::vector<std::int64_t> progress;
+        handle.file_progress(progress);
+        for (int i = 0; i < files.num_files(); ++i)
+        {
+            auto const index = lt::file_index_t(i);
+            if (files.pad_file_at(index)
+                || static_cast<std::size_t>(i) >= progress.size())
+            {
+                continue;
+            }
+            // Only files at 100% lose ".part": an incomplete file
+            // resumed after a pause keeps its partial name until the
+            // file completes (file_completed_alert strips it then).
+            std::int64_t const size = files.file_size(index);
+            if (size <= 0 || progress[static_cast<std::size_t>(i)] < size)
+            {
+                continue;
+            }
+            std::string const path = files.file_path(index, "");
+            if (path.empty() || !ends_with_part(path))
+            {
+                continue;
+            }
+            try
+            {
+                handle.rename_file(index, path.substr(0, path.size() - 5));
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+void TorrentStore::clear_partial_file(libtorrent::torrent_handle const& handle,
+                                     libtorrent::file_index_t index)
+{
+    if (!rename_partial_files_enabled())
+    {
+        return;
+    }
+    try
+    {
+        auto const info = handle.torrent_file();
+        if (!info)
+        {
+            return;
+        }
+        auto const& files = info->files();
+        if (index < lt::file_index_t(0) || index >= lt::file_index_t(files.num_files())
+            || files.pad_file_at(index))
+        {
+            return;
+        }
+        // The alert itself means the file is complete, so no
+        // progress check is needed here.
+        std::string const path = files.file_path(index, "");
+        if (path.empty() || !ends_with_part(path))
+        {
+            return;
+        }
+        try
+        {
+            handle.rename_file(index, path.substr(0, path.size() - 5));
+        }
+        catch (...)
+        {
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
 void TorrentStore::start(std::vector<int> const& ids)
 {
     for (int const id : ids)
@@ -1162,6 +1412,7 @@ void TorrentStore::start(std::vector<int> const& ids)
         {
             bool const seed_queue = handle_is_seeding(*found);
             found->resume();
+            clear_partial_files(*found);
             std::lock_guard<std::mutex> lock(mutex_);
             if (auto const it = metas_.find(id); it != metas_.end())
             {
@@ -1188,6 +1439,7 @@ void TorrentStore::pause(std::vector<int> const& ids)
         if (auto const found = handle(id))
         {
             found->pause();
+            mark_partial_files(*found);
         }
         std::lock_guard<std::mutex> lock(mutex_);
         dequeue_locked(id);
@@ -1695,6 +1947,7 @@ void TorrentStore::start_now(std::vector<int> const& ids)
         {
             bool const seed_queue = handle_is_seeding(*found);
             found->resume();
+            clear_partial_files(*found);
             std::lock_guard<std::mutex> lock(mutex_);
             if (auto const it = metas_.find(id); it != metas_.end())
             {
@@ -2669,6 +2922,13 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         {
             a->handle.force_recheck();
         }
+    }
+    else if (auto const* a = lt::alert_cast<lt::file_completed_alert>(alert))
+    {
+        // A file just completed: drop its ".part" suffix (if it has
+        // one) without waiting for the next start/pause cycle.
+        // clear_partial_file() guards on rename_partial_files.
+        clear_partial_file(a->handle, a->index);
     }
     else if (auto const* a = lt::alert_cast<lt::state_changed_alert>(alert))
     {

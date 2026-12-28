@@ -61,7 +61,7 @@ second one reads the same `resume/` and continues without re-checking.
 - **Packaging.** Arch `PKGBUILD` + user systemd service
   (`packaging/arch/`): shared `~/.config/transmission-daemon` config
   dir, `Conflicts=transmission-daemon.service` so both daemons never
-  run at once. Releases are tagged (`v0.1.4` is current).
+  run at once. Releases are tagged (`v0.1.5` is current).
 - **RPC details (M16).** `rpc-host-whitelist` (exact addresses, CIDR
   ranges, `*`) and `anti-brute-force` (pause after N failed logins)
   are enforced per remote address; `torrent-add` fetches `http://` /

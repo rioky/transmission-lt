@@ -5,6 +5,11 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
+
 #include "settings_map.hpp"
 
 #include <libtorrent/aux_/session_impl.hpp>
@@ -39,6 +44,11 @@ std::uint16_t pick_random_port(Settings const& settings)
 Engine::Engine(Settings const& settings)
     : settings_(settings)
 {
+#if !defined(_WIN32)
+    // umask has no libtorrent equivalent: apply it process-wide
+    // before the session creates any files. Windows: no-op.
+    ::umask(static_cast<mode_t>(settings_.umask));
+#endif
     // peer_port_random_on_start: pick once from the configured range
     // and keep it in the Engine's copy; build_listen_interfaces then
     // uses a fixed port instead of 0.

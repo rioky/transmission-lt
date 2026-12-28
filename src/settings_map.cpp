@@ -470,6 +470,16 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
     }
 #endif
 
+    // --- verify pacing -----------------------------------------------------
+    // sleep_per_seconds_during_verify is already in milliseconds, the
+    // unit of file_checks_delay_per_block. The enum only exists under
+    // the default (ABI 1) build, like cache_size above; newer ABIs use
+    // a deprecated placeholder instead.
+#if defined(TORRENT_ABI_VERSION) && (TORRENT_ABI_VERSION == 1)
+    pack.set_int(libtorrent::settings_pack::file_checks_delay_per_block,
+        clamp_int(static_cast<std::int64_t>(settings.sleep_per_seconds_during_verify)));
+#endif
+
     // --- log verbosity ---------------------------------------------------
     pack.set_int(libtorrent::settings_pack::alert_mask,
                  clamp_int(static_cast<std::int64_t>(alert_mask_for_message_level(settings.message_level))));

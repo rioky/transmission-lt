@@ -304,6 +304,20 @@ public:
 private:
     void sweep_loop();
     void on_store_alert(libtorrent::alert const* alert);
+    // rename-partial-files (settings.rename_partial_files, default
+    // true): libtorrent 2.0.16 has no incomplete_files_ext, so
+    // TorrentStore emulates Transmission's ".part" suffix itself.
+    // mark_partial_files() appends ".part" to every incomplete file
+    // (called on pause); clear_partial_files() strips ".part" from
+    // files at 100% progress (called on start/resume);
+    // clear_partial_file() strips it from one file that just
+    // completed (file_completed_alert). All no-ops when the setting
+    // is off; rename failures are ignored (rename_file is async).
+    bool rename_partial_files_enabled() const;
+    void mark_partial_files(libtorrent::torrent_handle const& handle);
+    void clear_partial_files(libtorrent::torrent_handle const& handle);
+    void clear_partial_file(libtorrent::torrent_handle const& handle,
+                            libtorrent::file_index_t index);
     // Writes one resume file in the upstream Transmission format.
     void write_transmission_resume(libtorrent::save_resume_data_alert const& rd);
     void write_torrents_json(std::vector<TorrentMeta> const& snapshot);
