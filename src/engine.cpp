@@ -123,7 +123,14 @@ void Engine::stop()
     // responsive while the last alerts are dispatched.
     alert_thread_.join();
     session_->pause();
-    session_->abort();
+    // Keep the proxy alive until the session is gone: its destructor
+    // synchronizes the io threads. Resetting session_ here (instead
+    // of leaving it to ~Engine) closes the torrent file handles
+    // before stop() returns, so callers can remove download dirs
+    // immediately -- on Windows an open handle blocks remove_all().
+    auto proxy = session_->abort();
+    session_.reset();
+    (void)proxy;
 }
 
 void Engine::apply_settings(Settings const& settings)

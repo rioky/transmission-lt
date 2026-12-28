@@ -44,9 +44,11 @@ public:
     void start();
 
     // Idempotent. Wakes the alert thread, joins it, drains any
-    // remaining alerts, then session::pause() and session::abort().
-    // Must not be called from inside the alert handler itself
-    // (handled: sets the running flag and returns without joining).
+    // remaining alerts, then session::pause(), session::abort() and
+    // destroys the session (closing torrent file handles) before
+    // returning. Must not be called from inside the alert handler
+    // itself (handled: sets the running flag and returns without
+    // joining).
     void stop();
 
     // Re-applies settings to the live session via

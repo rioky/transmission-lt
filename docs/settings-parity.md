@@ -55,7 +55,7 @@ snake_case and camelCase spellings, plus the same int forms;
 | `ip-endpoints-ipv6` | `https://ip6.transmissionbt.com/` | full | fallback fetch when `announce-ip` empty + enabled, at startup and on `session-set` (re-fetch); no libtorrent equivalent |
 | `lpd-enabled` | `true` | full | `settings_map` → `enable_lsd` |
 | `message-level` | `info` | full | mapped onto `alert_mask` (off / critical / error / warn / info / trace) |
-| `peer-congestion-algorithm` | `""` | approx | no TCP knob (OS handles it); mapped onto `utp_gain_factor` (bbr/htcp/westwood 4, cubic 3, reno 2) |
+| `peer-congestion-algorithm` | `""` | approx | no TCP knob (OS handles it); mapped onto `utp_gain_factor` (bbr/htcp/westwood 4, cubic 3, reno 2; empty/unknown leaves libtorrent default 3000) |
 | `peer-limit-global` | 200 | full | `connections_limit` |
 | `peer-limit-per-torrent` | 50 | full | `set_max_connections()` on add and on `session-set` (torrents with an own `peer-limit` keep theirs) |
 | `peer-port` | 51413 | full | `listen_interfaces`; `session-set` re-applies live |

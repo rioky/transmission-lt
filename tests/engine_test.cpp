@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include <libtorrent/alert.hpp>
+
 #include "engine.hpp"
 #include "settings.hpp"
 #include "settings_map.hpp"
@@ -299,8 +301,9 @@ void test_peer_congestion_algorithm()
     auto gain = [&] {
         return make_settings_pack(s).get_int(libtorrent::settings_pack::utp_gain_factor);
     };
-    // No algorithm: libtorrent default (3), set explicitly for cubic.
-    assert(gain() == 3);
+    // No algorithm: libtorrent default (3000 bytes/RTT) is left
+    // untouched; cubic sets the explicit gain instead.
+    assert(gain() == 3000);
     s.peer_congestion_algorithm = "cubic";
     assert(gain() == 3);
     s.peer_congestion_algorithm = "bbr";
@@ -310,7 +313,7 @@ void test_peer_congestion_algorithm()
     s.peer_congestion_algorithm = "reno";
     assert(gain() == 2);
     s.peer_congestion_algorithm = "unknown";
-    assert(gain() == 3);
+    assert(gain() == 3000);
     std::cout << "peer-congestion-algorithm utp_gain_factor OK\n";
 }
 

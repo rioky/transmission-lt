@@ -115,8 +115,9 @@ std::string to_lower(std::string_view text)
 // peer-congestion-algorithm names a TCP congestion algorithm, but
 // libtorrent leaves TCP to the OS; the closest knob is the uTP
 // congestion-window gain. Aggressive algorithms (bbr, htcp) raise it,
-// conservative ones (reno) lower it, cubic keeps the libtorrent
-// default (3). Returns -1 for "" / unknown: leave the default alone.
+// conservative ones (reno) lower it, cubic sets it explicitly to 3.
+// Returns -1 for "" / unknown: leave the libtorrent default (3000)
+// alone.
 int utp_gain_factor_for(std::string const& algorithm)
 {
     std::string const name = to_lower(algorithm);
@@ -728,8 +729,10 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
 #endif
 
     // --- log verbosity ---------------------------------------------------
+    // No clamp: the full 32-bit mask (trace == all bits) must survive;
+    // clamp_int would cut 0xFFFFFFFF down to INT_MAX.
     pack.set_int(libtorrent::settings_pack::alert_mask,
-                 clamp_int(static_cast<std::int64_t>(alert_mask_for_message_level(settings.message_level))));
+                 static_cast<int>(alert_mask_for_message_level(settings.message_level)));
 
     // --- sequential download ---------------------------------------------------
     // Approximation only: auto_sequential downloads sequentially

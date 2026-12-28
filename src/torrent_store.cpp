@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <thread>
 #include <ctime>
 #include <cstdlib>
 #include <fstream>
@@ -910,8 +911,13 @@ void TorrentStore::scrape_paused_torrents(std::chrono::steady_clock::time_point 
         }
         if (due)
         {
-            // idx -1: scrape the last working tracker.
-            found->scrape_tracker(-1);
+            // Scrape every tracker explicitly: -1 maps to
+            // m_last_working_tracker, which may be unset or point at
+            // a non-UDP tracker that cannot scrape.
+            for (std::size_t i = 0; i < found->trackers().size(); ++i)
+            {
+                found->scrape_tracker(static_cast<int>(i));
+            }
         }
     }
 }
@@ -1128,10 +1134,34 @@ AddOutcome TorrentStore::add_metainfo(std::vector<char> const& metainfo, bool pa
         return AddOutcome{existing_id_for_hash(info_hash), true}; // duplicate
     }
 
+    // Register the meta BEFORE add_torrent(): torrent_added_alert
+    // can be dispatched by the alert thread before add_torrent()
+    // returns, and id_for_handle() resolves alerts through metas_.
     int id = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (has_info_hash)
+        {
+            for (auto const& entry : metas_)
+            {
+                if (entry.second.has_info_hash && entry.second.info_hash == info_hash)
+                {
+                    return AddOutcome{entry.first, true}; // already registered
+                }
+            }
+        }
         id = next_id_++;
+        TorrentMeta meta;
+        meta.id = id;
+        meta.info_hash = info_hash;
+        meta.has_info_hash = has_info_hash;
+        meta.name = name;
+        meta.download_dir = resolved_save_path;
+        meta.added_date = now_epoch_seconds();
+        meta.edit_date = meta.added_date;
+        meta.source = "metainfo";
+        meta.queue_position = 0;
+        metas_.emplace(id, std::move(meta));
     }
 
     lt::add_torrent_params params;
@@ -1144,49 +1174,29 @@ AddOutcome TorrentStore::add_metainfo(std::vector<char> const& metainfo, bool pa
     auto const added = engine_.session().add_torrent(std::move(params), add_ec);
     if (add_ec || !added.is_valid())
     {
+        std::lock_guard<std::mutex> lock(mutex_);
+        metas_.erase(id);
         return AddOutcome{};
     }
-    TorrentMeta meta;
-    meta.id = id;
-    meta.info_hash = info_hash;
-    meta.has_info_hash = has_info_hash;
-    meta.name = name;
-    meta.download_dir = resolved_save_path;
-    meta.added_date = now_epoch_seconds();
-    meta.edit_date = meta.added_date;
-    meta.source = "metainfo";
-    meta.queue_position = 0;
     bool const seed_queue = handle_is_seeding(added);
-
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        // A concurrent add of the same torrent may have won the race
-        // between the find_torrent() check above and add_torrent().
-        if (has_info_hash)
-        {
-            for (auto const& entry : metas_)
-            {
-                if (entry.second.has_info_hash && entry.second.info_hash == info_hash)
-                {
-                    return AddOutcome{entry.first, true}; // already registered
-                }
-            }
-        }
         if (!resume_dir_.empty() && has_info_hash)
         {
             // Keep a copy of the .torrent next to the resume files;
             // `torrent_file` reports it. Also mirror it into
             // <config>/torrents/ so the upstream daemon finds it
             // when the two share a config dir.
-            meta.torrent_file = resume_dir_ / (info_hash_hex(info_hash) + ".torrent");
-            std::ofstream out(meta.torrent_file, std::ios::binary | std::ios::trunc);
+            auto const torrent_file_path =
+                resume_dir_ / (info_hash_hex(info_hash) + ".torrent");
+            std::ofstream out(torrent_file_path, std::ios::binary | std::ios::trunc);
             if (out)
             {
                 out.write(metainfo.data(), static_cast<std::streamsize>(metainfo.size()));
             }
             std::filesystem::path const shared = resume_dir_.parent_path()
                 / "torrents" / (info_hash_hex(info_hash) + ".torrent");
-            if (shared != meta.torrent_file)
+            if (shared != torrent_file_path)
             {
                 std::error_code sec;
                 std::filesystem::create_directories(shared.parent_path(), sec);
@@ -1197,8 +1207,11 @@ AddOutcome TorrentStore::add_metainfo(std::vector<char> const& metainfo, bool pa
                                      static_cast<std::streamsize>(metainfo.size()));
                 }
             }
+            if (auto const it = metas_.find(id); it != metas_.end())
+            {
+                it->second.torrent_file = torrent_file_path;
+            }
         }
-        metas_.emplace(id, std::move(meta));
         ++files_added_;
         if (!paused)
         {
@@ -1257,10 +1270,30 @@ AddOutcome TorrentStore::add_magnet(std::string const& magnet_uri, bool paused,
         return AddOutcome{existing_id_for_hash(info_hash), true}; // duplicate
     }
 
+    // Register the meta BEFORE add_torrent() (see add_metainfo()):
+    // torrent_added_alert may be dispatched before it returns.
     int id = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        for (auto const& entry : metas_)
+        {
+            if (entry.second.has_info_hash && entry.second.info_hash == info_hash)
+            {
+                return AddOutcome{entry.first, true}; // concurrent add won the race
+            }
+        }
         id = next_id_++;
+        TorrentMeta meta;
+        meta.id = id;
+        meta.info_hash = info_hash;
+        meta.has_info_hash = has_info_hash;
+        meta.name = name;
+        meta.download_dir = resolved_save_path;
+        meta.added_date = now_epoch_seconds();
+        meta.edit_date = meta.added_date;
+        meta.source = "magnet";
+        meta.queue_position = 0;
+        metas_.emplace(id, std::move(meta));
     }
 
     apply_common_params(params, settings, paused, resolved_save_path);
@@ -1276,30 +1309,13 @@ AddOutcome TorrentStore::add_magnet(std::string const& magnet_uri, bool paused,
     auto const added = engine_.session().add_torrent(std::move(params), add_ec);
     if (add_ec || !added.is_valid())
     {
+        std::lock_guard<std::mutex> lock(mutex_);
+        metas_.erase(id);
         return AddOutcome{};
     }
-    TorrentMeta meta;
-    meta.id = id;
-    meta.info_hash = info_hash;
-    meta.has_info_hash = has_info_hash;
-    meta.name = name;
-    meta.download_dir = resolved_save_path;
-    meta.added_date = now_epoch_seconds();
-    meta.edit_date = meta.added_date;
-    meta.source = "magnet";
-    meta.queue_position = 0;
     bool const seed_queue = handle_is_seeding(added);
-
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto const& entry : metas_)
-        {
-            if (entry.second.has_info_hash && entry.second.info_hash == info_hash)
-            {
-                return AddOutcome{entry.first, true}; // concurrent add won the race
-            }
-        }
-        metas_.emplace(id, std::move(meta));
         ++files_added_;
         if (!paused)
         {
@@ -2041,6 +2057,27 @@ void TorrentStore::set_sequential_download(int id, bool enabled)
     }
 }
 
+// Push `current` (already edited in place) to libtorrent and wait
+// until get_file_priorities() reflects it. prioritize_files() only
+// updates m_file_priority when the disk job comes back, so a single
+// get_file_priorities() right after it can still return the old
+// vector -- and a following set_* call would then build on stale
+// state. Poll up to ~1 s; give up quietly (the change still lands).
+void wait_file_priorities_applied(lt::torrent_handle const& found,
+                                  std::vector<lt::download_priority_t> const& current)
+{
+    found.prioritize_files(current);
+    for (int attempt = 0; attempt < 200; ++attempt)
+    {
+        auto const applied = found.get_file_priorities();
+        if (applied == current)
+        {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
 // Apply a priority change to `indices` (empty = all files) on top of
 // the handle's current priorities. No metadata yet -> no-op.
 void TorrentStore::set_file_priority(int id, std::vector<int> const& indices, int priority)
@@ -2073,10 +2110,7 @@ void TorrentStore::set_file_priority(int id, std::vector<int> const& indices, in
                 }
             }
         }
-        found->prioritize_files(current);
-        // Sync barrier: prioritize_files() is async; a query forces
-        // the main thread to process it before we return.
-        (void)found->get_file_priorities();
+        wait_file_priorities_applied(*found, current);
     }
     catch (...)
     {
@@ -2116,8 +2150,7 @@ void TorrentStore::set_files_wanted(int id, std::vector<int> const& indices, boo
                 }
             }
         }
-        found->prioritize_files(current);
-        (void)found->get_file_priorities(); // sync barrier, as above
+        wait_file_priorities_applied(*found, current);
     }
     catch (...)
     {
@@ -3112,17 +3145,23 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
     }
     // Tracker activity: map the alert's handle back to a store id.
     auto id_for_handle = [this](libtorrent::torrent_handle const& h) -> int {
-        auto const info = h.torrent_file();
-        if (info)
+        // torrent_file() is null for a magnet until metadata arrives;
+        // the status hash is available from the start.
+        lt::sha1_hash hash;
+        if (auto const info = h.torrent_file())
         {
-            auto const hash = info->info_hash();
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (auto const& entry : metas_)
+            hash = info->info_hash();
+        }
+        else
+        {
+            hash = h.status().info_hashes.get_best();
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto const& entry : metas_)
+        {
+            if (entry.second.has_info_hash && entry.second.info_hash == hash)
             {
-                if (entry.second.has_info_hash && entry.second.info_hash == hash)
-                {
-                    return entry.first;
-                }
+                return entry.first;
             }
         }
         return 0;
@@ -4062,8 +4101,7 @@ std::optional<std::string> TorrentStore::fetch_url(std::string const& url,
 
     auto const header_end = response.find("\r\n\r\n");
     if (header_end == std::string::npos
-        || response.compare(0, 9, "HTTP/1.1 2") != 0
-        && response.compare(0, 9, "HTTP/1.0 2") != 0)
+        || (response.rfind("HTTP/1.1 2", 0) != 0 && response.rfind("HTTP/1.0 2", 0) != 0))
     {
         return std::nullopt;
     }

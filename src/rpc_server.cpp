@@ -2033,18 +2033,21 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             {
                 store_.set_file_priority(id, priority_normal, 0);
             }
-            for (auto const& [index, value] : priority_map)
-            {
-                if (value.is_number())
-                {
-                    store_.set_file_priority(id, {index}, static_cast<int>(value.get<std::int64_t>()));
-                }
-            }
+            // Wanted first, then priority: in libtorrent both live in
+            // one value, so applying priority last keeps it when both
+            // maps name the same index (as upstream does).
             for (auto const& [index, value] : wanted_map)
             {
                 if (value.is_boolean())
                 {
                     store_.set_files_wanted(id, {index}, value.get<bool>());
+                }
+            }
+            for (auto const& [index, value] : priority_map)
+            {
+                if (value.is_number())
+                {
+                    store_.set_file_priority(id, {index}, static_cast<int>(value.get<std::int64_t>()));
                 }
             }
             if (tracker_list.has_value())
@@ -2244,12 +2247,19 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         nlohmann::json out = nlohmann::json::array();
         for (auto const& group : store_.groups(names))
         {
+            // Both spellings, as elsewhere: hyphenated is the wire
+            // form clients send back to group-set.
             out.push_back({
                 {"name", group.name},
+                {"speed-limit-down", group.speed_limit_down},
                 {"speed_limit_down", group.speed_limit_down},
+                {"speed-limit-down-enabled", group.speed_limit_down_enabled},
                 {"speed_limit_down_enabled", group.speed_limit_down_enabled},
+                {"speed-limit-up", group.speed_limit_up},
                 {"speed_limit_up", group.speed_limit_up},
+                {"speed-limit-up-enabled", group.speed_limit_up_enabled},
                 {"speed_limit_up_enabled", group.speed_limit_up_enabled},
+                {"honors-session-limits", group.honors_session_limits},
                 {"honors_session_limits", group.honors_session_limits},
             });
         }
