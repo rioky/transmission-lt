@@ -1669,6 +1669,10 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             {
                 store_.set_bandwidth_priority(*outcome->id, *priority);
             }
+            else if (auto const priority = get_int_arg(arguments, "bandwidthPriority"); priority.has_value())
+            {
+                store_.set_bandwidth_priority(*outcome->id, *priority);
+            }
             if (auto const seq = get_bool_arg_opt(arguments, "sequential-download"); seq.has_value())
             {
                 store_.set_sequential_download(*outcome->id, *seq);
@@ -1770,6 +1774,7 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         std::optional<int> const upload_slots = get_int_arg(arguments, "upload-slots");
         std::optional<int> const bandwidth_priority = get_int_arg(arguments, "bandwidth_priority");
         std::optional<int> const bandwidth_priority_hyphen = get_int_arg(arguments, "bandwidth-priority");
+        std::optional<int> const bandwidth_priority_camel = get_int_arg(arguments, "bandwidthPriority");
         std::optional<bool> const paused_arg = [&]() -> std::optional<bool> {
             if (auto const* value = arg_find(arguments, "paused");
                 value != nullptr && value->is_boolean())
@@ -1933,6 +1938,10 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             else if (bandwidth_priority_hyphen.has_value())
             {
                 store_.set_bandwidth_priority(id, *bandwidth_priority_hyphen);
+            }
+            else if (bandwidth_priority_camel.has_value())
+            {
+                store_.set_bandwidth_priority(id, *bandwidth_priority_camel);
             }
             if (arg_find(arguments, "honors-session-limits") != nullptr)
             {
@@ -2149,7 +2158,10 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         std::optional<std::string> const protocol = get_string_arg(arguments, "ip-protocol");
         std::string const normalized_protocol = protocol.has_value() ? lowercased(*protocol) : "";
         bool const ipv6 = normalized_protocol == "ipv6";
-        nlohmann::json result{{"port-is-open", test_port(settings_.peer_port, ipv6)}};
+        // engine_.peer_port() is the port actually picked when
+        // peer-port-random-on-start is on; settings_ may still hold
+        // the pre-pick value.
+        nlohmann::json result{{"port-is-open", test_port(engine_.peer_port(), ipv6)}};
         if (normalized_protocol == "ipv4" || normalized_protocol == "ipv6")
         {
             result["ip-protocol"] = normalized_protocol;
@@ -2316,8 +2328,14 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
     {
         if (auto const name = get_string_arg(arguments, "name"); name.has_value())
         {
+            // Partial updates: start from the existing group so keys
+            // absent from this call keep their previous values.
             BandwidthGroup group;
             group.name = *name;
+            for (auto const& existing : store_.groups({*name}))
+            {
+                group = existing;
+            }
             if (auto const value = get_int_arg(arguments, "speed-limit-down"); value.has_value())
             {
                 group.speed_limit_down = *value;

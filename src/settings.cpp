@@ -29,7 +29,9 @@ void take_uint(nlohmann::json const& doc, char const* key, Int& dst)
     if (auto it = doc.find(key); it != doc.end() && (it->is_number_integer() || it->is_number_unsigned()))
     {
         auto const value = it->get<std::int64_t>();
-        if (value >= 0)
+        // Bound by the destination type: an unbounded cast would wrap
+        // e.g. a peer-port of 70000 down to 4464.
+        if (value >= 0 && value <= static_cast<std::int64_t>(std::numeric_limits<Int>::max()))
         {
             dst = static_cast<Int>(value);
         }

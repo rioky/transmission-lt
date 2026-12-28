@@ -617,18 +617,18 @@ void HttpServer::stop()
         }
     }
 
-    std::vector<std::thread> workers;
+    std::vector<Worker> workers;
     {
         std::lock_guard<std::mutex> lock(workers_mutex_);
         workers.swap(workers_);
     }
     for (auto& worker : workers)
     {
-        if (!worker.joinable())
+        if (!worker.thread.joinable())
         {
             continue;
         }
-        if (worker.get_id() == std::this_thread::get_id())
+        if (worker.thread.get_id() == std::this_thread::get_id())
         {
             // The handler runs in a worker thread and session-set
             // calls stop() from inside it: joining ourselves would
@@ -636,11 +636,11 @@ void HttpServer::stop()
             // (send_response + close) and exits on its own, and a
             // joinable std::thread left in `workers` would terminate
             // in the vector's destructor.
-            worker.detach();
+            worker.thread.detach();
         }
         else
         {
-            worker.join();
+            worker.thread.join();
         }
     }
 
@@ -708,9 +708,29 @@ void HttpServer::accept_loop(Socket listen_socket, Handler handler)
         try
         {
             std::lock_guard<std::mutex> lock(workers_mutex_);
-            workers_.emplace_back([this, client, handler, remote_address] {
+            // Reap workers that already finished: join() on a done
+            // thread returns at once, and dropping the entry keeps
+            // workers_ bounded by in-flight connections, not total.
+            for (auto it = workers_.begin(); it != workers_.end();)
+            {
+                if (it->done->load() && it->thread.joinable())
+                {
+                    it->thread.join();
+                    it = workers_.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            Worker worker;
+            worker.done = done;
+            worker.thread = std::thread([this, client, handler, remote_address, done] {
                 handle_connection(client, handler, remote_address);
+                done->store(true);
             });
+            workers_.push_back(std::move(worker));
         }
         catch (...)
         {

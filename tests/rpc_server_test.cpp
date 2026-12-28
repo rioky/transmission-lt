@@ -629,6 +629,12 @@ void test_m3()
     assert(torrent["group"] == "test-group");
     assert(torrent["labels"] == nlohmann::json::array({"m3"}));
     assert(torrent["sequential_download"] == true);
+    // The GUI sends camelCase bandwidthPriority (upstream spelling).
+    rpc_call(port, session_id, "torrent-set",
+             {{"ids", nlohmann::json::array({real_id})},
+              {"bandwidthPriority", -1}});
+    torrent = get_torrent(port, session_id, real_id, {"bandwidthPriority"});
+    assert(torrent["bandwidthPriority"] == -1);
 
     // File priorities / wanted via array forms.
     rpc_call(port, session_id, "torrent-set",
@@ -834,6 +840,18 @@ void test_m4()
         auto const found = store.handle(metas[0].id);
         assert(found.has_value());
         assert(bool(found->status().flags & libtorrent::torrent_flags::paused));
+        // remove() drops the resume file too, or the next restore
+        // would resurrect the torrent.
+        store.remove({metas[0].id}, false);
+        bool have_resume = false;
+        for (auto const& entry : std::filesystem::directory_iterator(resume_dir))
+        {
+            if (entry.path().extension() == ".resume")
+            {
+                have_resume = true;
+            }
+        }
+        assert(!have_resume);
         engine.stop();
     }
 
@@ -1166,7 +1184,7 @@ void test_m6()
             TorrentStore store(engine, settings, resume_dir);
             auto const base = store.stats_base();
             assert(base.session_count == 2);
-            assert(base.files_added == 2); // one add + one restore
+            assert(base.files_added == 1); // restore does not re-count
             engine.stop();
         }
         std::filesystem::remove_all(resume_dir, ec);

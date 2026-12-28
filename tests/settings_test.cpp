@@ -402,10 +402,9 @@ void test_int_enum_forms()
 
     // alt-speed-time-day: int mask <-> string, for the named schedules
     // plus single days (whose full names map back to the same mask).
-    // (Mask 0 loads to "" but "" writes back as 127/"all", so it is
-    // intentionally not in this bidirectional list.)
+    // Mask 0 is "none" (not "": "" would mask back to 127/"all").
     const std::pair<int, char const*> kSchedDays[] = {
-        { 127, "all" }, { 62, "weekdays" }, { 65, "weekends" },
+        { 127, "all" }, { 62, "weekdays" }, { 65, "weekends" }, { 0, "none" },
         { 1, "sunday" }, { 2, "monday" }, { 64, "saturday" },
     };
     for (auto const& [mask, name] : kSchedDays)
@@ -443,6 +442,9 @@ void test_bad_values_ignored()
     Settings s;
     auto const default_download_dir = s.download_dir;
     auto const default_incomplete_dir = s.incomplete_dir;
+    // Out-of-range uint16 ports keep the default instead of wrapping.
+    s.load_from_json(nlohmann::json::parse(R"({"peer-port": 70000})"));
+    assert(s.peer_port == 51413);
     s.load_from_json(nlohmann::json::parse(R"({
         "peer-port": "51413",
         "rpc-port": -1,

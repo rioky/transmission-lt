@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -111,6 +112,14 @@ private:
     int actual_port_ = 0;
     std::atomic<bool> running_{false};
     std::thread accept_thread_;
-    std::vector<std::thread> workers_;
+    // `done` is set by the worker itself when it exits, so the accept
+    // loop can join + drop finished workers instead of accumulating
+    // one joinable std::thread per connection forever.
+    struct Worker
+    {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
+    };
+    std::vector<Worker> workers_;
     std::mutex workers_mutex_;
 };

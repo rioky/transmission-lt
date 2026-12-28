@@ -28,6 +28,10 @@ inline int sched_day_mask(std::string const& day)
     {
         return 127;
     }
+    if (lowered == "none")
+    {
+        return 0;
+    }
     if (lowered == "weekdays")
     {
         return 62;
@@ -75,9 +79,14 @@ inline int sched_day_mask(std::string const& day)
 
 // Inverse of sched_day_mask(): 127 -> "all", 62 -> "weekdays",
 // 65 -> "weekends", otherwise the comma-separated full weekday
-// names for the set bits (Sunday first). 0 -> "".
+// names for the set bits (Sunday first). 0 -> "none": "" would
+// mask back to 127 ("all") and lose the empty set on round-trip.
 inline std::string sched_day_name(int mask)
 {
+    if (mask == 0)
+    {
+        return "none";
+    }
     if (mask == 127)
     {
         return "all";

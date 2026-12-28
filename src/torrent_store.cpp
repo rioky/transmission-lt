@@ -123,6 +123,14 @@ void apply_common_params(lt::add_torrent_params& params, Settings const& setting
     {
         params.flags |= lt::torrent_flags::sequential_download;
     }
+    // libtorrent 2.0.16 has no session-level pex on/off; the flag is
+    // per torrent. Engine only installs the ut_pex plugin when enabled,
+    // so a newly added torrent must also carry disable_pex.
+    params.flags &= ~lt::torrent_flags::disable_pex;
+    if (!settings.pex_enabled)
+    {
+        params.flags |= lt::torrent_flags::disable_pex;
+    }
 }
 
 // Transmission's -1/0/1 bandwidth_priority on libtorrent's 0..255
@@ -1760,27 +1768,49 @@ void TorrentStore::remove(std::vector<int> const& ids, bool delete_files)
         }
         // Erase even when the handle was not found (stale meta), so
         // remove() always cleans up the registry entry.
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (auto const it = metas_.find(id); it != metas_.end() && it->second.has_info_hash)
+        std::string hash_hex_lower;
+        std::filesystem::path torrent_file;
         {
-            // Record the hash for "recently-active", most recent first.
-            static constexpr char digits[] = "0123456789ABCDEF";
-            std::string hash_hex;
-            std::string const binary = it->second.info_hash.to_string();
-            hash_hex.reserve(binary.size() * 2);
-            for (unsigned char byte : binary)
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (auto const it = metas_.find(id); it != metas_.end() && it->second.has_info_hash)
             {
-                hash_hex.push_back(digits[byte >> 4]);
-                hash_hex.push_back(digits[byte & 0x0f]);
+                // Record the hash for "recently-active", most recent first.
+                static constexpr char digits[] = "0123456789ABCDEF";
+                std::string hash_hex;
+                std::string const binary = it->second.info_hash.to_string();
+                hash_hex.reserve(binary.size() * 2);
+                for (unsigned char byte : binary)
+                {
+                    hash_hex.push_back(digits[byte >> 4]);
+                    hash_hex.push_back(digits[byte & 0x0f]);
+                }
+                removed_.insert(removed_.begin(), std::move(hash_hex));
+                if (removed_.size() > 32)
+                {
+                    removed_.resize(32);
+                }
+                hash_hex_lower = info_hash_hex(it->second.info_hash);
+                torrent_file = it->second.torrent_file;
             }
-            removed_.insert(removed_.begin(), std::move(hash_hex));
-            if (removed_.size() > 32)
-            {
-                removed_.resize(32);
-            }
+            metas_.erase(id);
+            dequeue_locked(id);
         }
-        metas_.erase(id);
-        dequeue_locked(id);
+        // Drop the resume / metainfo copies too, or restore on the
+        // next start resurrects the removed torrent. Best effort:
+        // a stale or missing file is fine.
+        if (!resume_dir_.empty() && !hash_hex_lower.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove(resume_dir_ / (hash_hex_lower + ".resume"), ec);
+            std::filesystem::remove(resume_dir_ / (hash_hex_lower + ".torrent"), ec);
+            std::filesystem::remove(resume_dir_.parent_path() / "torrents"
+                                    / (hash_hex_lower + ".torrent"), ec);
+        }
+        if (!torrent_file.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove(torrent_file, ec);
+        }
     }
     refresh_queue_activation();
 }
@@ -3082,9 +3112,15 @@ void TorrentStore::write_transmission_resume(lt::save_resume_data_alert const& r
     entries.emplace_back("downloading-time-seconds", benc_int(params.active_time));
     entries.emplace_back("files", benc_string_list(files));
     entries.emplace_back("group", benc_string(meta.group));
+    // Internal modes 0 session / 1 global / 2 per-torrent / 3
+    // unlimited map to upstream resume modes 0 global / 1 single /
+    // 2 unlimited (same mapping rpc_fields uses for the wire).
+    auto const upstream_mode = [](int internal) -> std::int64_t {
+        return internal == 2 ? 1 : (internal == 3 ? 2 : 0);
+    };
     entries.emplace_back("idle-limit", benc_dict({
         {"idle-limit", benc_int(meta.seed_idle_limit)},
-        {"idle-mode", benc_int(meta.seed_idle_mode)},
+        {"idle-mode", benc_int(upstream_mode(meta.seed_idle_mode))},
     }));
     entries.emplace_back("labels", benc_string_list(meta.labels));
     int const max_peers = meta.has_peer_limit ? (meta.peer_limit < 0 ? 65535 : meta.peer_limit) : 65535;
@@ -3101,7 +3137,7 @@ void TorrentStore::write_transmission_resume(lt::save_resume_data_alert const& r
     std::snprintf(ratio_text, sizeof(ratio_text), "%.6f", meta.seed_ratio_limit);
     entries.emplace_back("ratio-limit", benc_dict({
         {"ratio-limit", benc_string(ratio_text)},
-        {"ratio-mode", benc_int(meta.seed_ratio_mode)},
+        {"ratio-mode", benc_int(upstream_mode(meta.seed_ratio_mode))},
     }));
     entries.emplace_back("seeding-time-seconds", benc_int(params.seeding_time));
     entries.emplace_back("sequential_download", benc_int(meta.sequential_download ? 1 : 0));
@@ -3564,7 +3600,8 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
         id = next_id_++;
         meta.id = id;
         metas_.emplace(id, std::move(meta));
-        ++files_added_;
+        // Restoring is not adding: files_added_ counts only
+        // torrents added this session, else it grows by N per restart.
     }
     // Own state from the resume dict (setters take the lock themselves).
     if (auto const labels = root.dict_find_list("labels"))
@@ -3580,6 +3617,11 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
     set_group(id, root.dict_find_string("group")
                     ? root.dict_find_string("group").string_value().to_string()
                     : std::string{});
+    // Upstream resume modes 0 global / 1 single / 2 unlimited
+    // map to internal 0 session / 2 per-torrent / 3 unlimited.
+    auto const to_internal_mode = [](std::int64_t upstream) -> int {
+        return upstream == 1 ? 2 : (upstream == 2 ? 3 : 0);
+    };
     if (auto const ratio = root.dict_find_dict("ratio-limit"))
     {
         // Transmission stores ratio-limit as a decimal string.
@@ -3594,12 +3636,13 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             {
             }
         }
-        set_seed_ratio(id, limit, static_cast<int>(ratio.dict_find_int_value("ratio-mode", 0)));
+        set_seed_ratio(id, limit,
+                       to_internal_mode(ratio.dict_find_int_value("ratio-mode", 0)));
     }
     if (auto const idle = root.dict_find_dict("idle-limit"))
     {
         set_seed_idle(id, static_cast<int>(idle.dict_find_int_value("idle-limit", -1)),
-                      static_cast<int>(idle.dict_find_int_value("idle-mode", 0)));
+                      to_internal_mode(idle.dict_find_int_value("idle-mode", 0)));
     }
     if (auto const limit = root.dict_find_dict("speed-limit-down"))
     {
@@ -3769,7 +3812,7 @@ void TorrentStore::restore_resume()
             id = next_id_++;
             meta.id = id;
             metas_.emplace(id, std::move(meta));
-            ++files_added_;
+            // Restoring is not adding (see restore_transmission_resume).
         }
         // Apply own state from the sidecar.
         if (saved.is_array())
