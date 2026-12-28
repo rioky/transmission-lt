@@ -360,6 +360,8 @@ double effective_idle_limit_minutes(TorrentMeta const& meta, Settings const* set
             return settings ? static_cast<double>(settings->idle_seeding_limit) : -1.0;
         case 2:
             return static_cast<double>(meta.seed_idle_limit);
+        case 3:
+            return -1.0; // unlimited
         default: // 0 session
             return settings && settings->idle_seeding_limit_enabled
                 ? static_cast<double>(settings->idle_seeding_limit) : -1.0;
@@ -960,8 +962,11 @@ nlohmann::json torrent_get_json(
                                  info->total_size())
         : (have_status ? status.total_done : 0);
 
+    // Upstream: -1 unavailable, -2 unknown (no rate yet). Paused and
+    // seeding torrents report -1 (seeding ratio ETA is not computed).
     std::int64_t eta = -1;
-    if (have_status && !status.is_seeding)
+    if (have_status && !status.is_seeding
+        && !(bool(status.flags & libtorrent::torrent_flags::paused)))
     {
         if (left_until_done <= 0)
         {
@@ -973,7 +978,7 @@ nlohmann::json torrent_get_json(
         }
         else
         {
-            eta = -1;
+            eta = -2;
         }
     }
 
@@ -1079,11 +1084,16 @@ nlohmann::json torrent_get_json(
     entries.push_back({"rate_upload", have_status ? static_cast<std::int64_t>(status.upload_payload_rate) : std::int64_t{0}, {}});
     entries.push_back({"uploaded_ever", have_status ? status.all_time_upload : std::int64_t{0}, {}});
     entries.push_back({"downloaded_ever", have_status ? status.all_time_download : std::int64_t{0}, {}});
+    // Upstream: uploaded_ever / size_when_done() (total_wanted when
+    // set, else total), -2 (inf) when the denominator is 0 and
+    // something was uploaded, else 0.
+    std::int64_t const size_when_done = have_status
+        ? (status.total_wanted > 0 ? status.total_wanted : status.total) : std::int64_t{0};
     entries.push_back({"upload_ratio",
-                       have_status && status.all_time_download > 0
+                       have_status && size_when_done > 0
                            ? static_cast<double>(status.all_time_upload)
-                                 / static_cast<double>(status.all_time_download)
-                           : -1.0,
+                                 / static_cast<double>(size_when_done)
+                           : (have_status && status.all_time_upload > 0 ? -2.0 : 0.0),
                        {}});
     entries.push_back({"total_uploaded", have_status ? status.total_upload : std::int64_t{0}, {}});
     entries.push_back({"total_downloaded", have_status ? status.total_download : std::int64_t{0}, {}});
@@ -1151,10 +1161,15 @@ nlohmann::json torrent_get_json(
     entries.push_back({"corrupt_ever", std::int64_t{0}, {}});
     entries.push_back({"bandwidth_priority", static_cast<std::int64_t>(meta.bandwidth_priority), {}});
     entries.push_back({"group", meta.group, {}});
+    // Internal modes 0 session / 1 global / 2 per-torrent / 3
+    // unlimited map to upstream's 0 global / 1 single / 2 unlimited.
+    auto const upstream_mode = [](int internal) -> std::int64_t {
+        return internal == 2 ? 1 : (internal == 3 ? 2 : 0);
+    };
     entries.push_back({"seed_ratio_limit", meta.seed_ratio_limit, {}});
-    entries.push_back({"seed_ratio_mode", static_cast<std::int64_t>(meta.seed_ratio_mode), {}});
+    entries.push_back({"seed_ratio_mode", upstream_mode(meta.seed_ratio_mode), {}});
     entries.push_back({"seed_idle_limit", static_cast<std::int64_t>(meta.seed_idle_limit), {}});
-    entries.push_back({"seed_idle_mode", static_cast<std::int64_t>(meta.seed_idle_mode), {}});
+    entries.push_back({"seed_idle_mode", upstream_mode(meta.seed_idle_mode), {}});
     entries.push_back({"files", files_json, {}});
     entries.push_back({"file_stats", file_stats_json, {}});
     entries.push_back({"file_count", info ? static_cast<std::int64_t>(info->num_files()) : std::int64_t{0}, {}});

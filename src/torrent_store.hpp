@@ -44,9 +44,9 @@ struct TorrentMeta
     int bandwidth_priority = 0; // -1 low, 0 normal, 1 high; applied as 0/128/255 via set_priority (ABI 1)
     bool honors_session_limits = true;
     double seed_ratio_limit = -1.0; // -1 = unset (mode 0/1 falls back to the session default)
-    int seed_ratio_mode = 0; // 0 session, 1 global, 2 per-torrent
+    int seed_ratio_mode = 0; // 0 session, 1 global, 2 per-torrent, 3 unlimited
     int seed_idle_limit = -1; // minutes, -1 = unset
-    int seed_idle_mode = 0; // 0 session, 1 global, 2 per-torrent
+    int seed_idle_mode = 0; // 0 session, 1 global, 2 per-torrent, 3 unlimited
     std::string group;
     bool sequential_download = false;
     int download_limit = -1; // KiB/s, -1 = unlimited

@@ -1803,25 +1803,34 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
                 store_.set_honors_session_limits(id,
                     get_bool_arg(arguments, "honors-session-limits", true));
             }
+            // Upstream modes 0 global / 1 single / 2 unlimited map to
+            // internal 0 session / 2 per-torrent / 3 unlimited.
+            auto const to_internal_mode = [](int upstream) -> int {
+                return upstream == 1 ? 2 : (upstream == 2 ? 3 : 0);
+            };
             if (auto const* value = arg_find(arguments, "seed-ratio-limit"); value != nullptr && value->is_number())
             {
                 int const mode = get_int_arg(arguments, "seed-ratio-mode")
+                    .transform(to_internal_mode)
                     .value_or(prior_meta ? prior_meta->seed_ratio_mode : 0);
                 store_.set_seed_ratio(id, value->get<double>(), mode);
             }
             else if (auto const mode = get_int_arg(arguments, "seed-ratio-mode"); mode.has_value())
             {
-                store_.set_seed_ratio(id, prior_meta ? prior_meta->seed_ratio_limit : -1.0, *mode);
+                store_.set_seed_ratio(id, prior_meta ? prior_meta->seed_ratio_limit : -1.0,
+                                      to_internal_mode(*mode));
             }
             if (auto const limit = get_int_arg(arguments, "seed-idle-limit"); limit.has_value())
             {
                 int const mode = get_int_arg(arguments, "seed-idle-mode")
+                    .transform(to_internal_mode)
                     .value_or(prior_meta ? prior_meta->seed_idle_mode : 0);
                 store_.set_seed_idle(id, *limit, mode);
             }
             else if (auto const mode = get_int_arg(arguments, "seed-idle-mode"); mode.has_value())
             {
-                store_.set_seed_idle(id, prior_meta ? prior_meta->seed_idle_limit : -1, *mode);
+                store_.set_seed_idle(id, prior_meta ? prior_meta->seed_idle_limit : -1,
+                                      to_internal_mode(*mode));
             }
             if (group.has_value())
             {

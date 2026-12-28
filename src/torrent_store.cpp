@@ -628,10 +628,11 @@ void TorrentStore::set_sequential_download_from_piece(int id, int piece)
     }
 }
 
-// Effective limits for one torrent, per Transmission modes:
+// Effective limits for one torrent, internal modes:
 // 0 = session (only when the session-wide enable is on),
-// 1 = global (session value, enable ignored), 2 = per-torrent.
-// Returns -1 when unlimited.
+// 1 = global (session value, enable ignored), 2 = per-torrent,
+// 3 = unlimited. Returns -1 when unlimited. (The RPC boundary
+// translates upstream's 0=global / 1=single / 2=unlimited.)
 double effective_ratio_limit(TorrentMeta const& meta, Settings const& settings)
 {
     switch (meta.seed_ratio_mode)
@@ -640,6 +641,8 @@ double effective_ratio_limit(TorrentMeta const& meta, Settings const& settings)
             return settings.seed_ratio_limit >= 0 ? settings.seed_ratio_limit : -1.0;
         case 2:
             return meta.seed_ratio_limit;
+        case 3:
+            return -1.0;
         default: // 0 session
             return settings.ratio_limit_enabled && settings.seed_ratio_limit >= 0
                 ? settings.seed_ratio_limit : -1.0;
@@ -654,6 +657,8 @@ double effective_idle_limit_minutes(TorrentMeta const& meta, Settings const& set
             return settings.idle_seeding_limit;
         case 2:
             return meta.seed_idle_limit;
+        case 3:
+            return -1.0;
         default: // 0 session
             return settings.idle_seeding_limit_enabled
                 ? static_cast<double>(settings.idle_seeding_limit) : -1.0;
@@ -1722,7 +1727,7 @@ void TorrentStore::set_seed_ratio(int id, double limit, int mode)
     if (auto const it = metas_.find(id); it != metas_.end())
     {
         it->second.seed_ratio_limit = limit;
-        it->second.seed_ratio_mode = std::clamp(mode, 0, 2);
+        it->second.seed_ratio_mode = std::clamp(mode, 0, 3);
     }
 }
 
@@ -1733,7 +1738,7 @@ void TorrentStore::set_seed_idle(int id, int limit_minutes, int mode)
     if (auto const it = metas_.find(id); it != metas_.end())
     {
         it->second.seed_idle_limit = limit_minutes;
-        it->second.seed_idle_mode = std::clamp(mode, 0, 2);
+        it->second.seed_idle_mode = std::clamp(mode, 0, 3);
     }
 }
 
