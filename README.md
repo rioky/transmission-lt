@@ -21,9 +21,9 @@ It is a drop-in replacement at the file level:
 - `resume/*.resume` and `torrents/*.torrent` — written in the upstream
   bencode format, so the two daemons share one config dir.
 - RPC — Transmission 4.x, `rpc-version` 19, legacy and JSON-RPC 2.0
-  dialects, all 24 methods. Any client that talks to upstream works
-  unchanged (tested with `transgui-fyne` and the original
-  transmission-qt/gtk).
+  dialects, all 24 upstream methods plus `blocklist-size`. Any
+  client that talks to upstream works unchanged (tested with
+  `transgui-fyne` and the original transmission-qt/gtk).
 
 Switching daemons is just stopping one and starting the other: the
 second one reads the same `resume/` and continues without re-checking.
@@ -38,14 +38,17 @@ second one reads the same `resume/` and continues without re-checking.
   handshake, Basic auth (SHA1-digest passwords), `rpc-url` prefix
   handling, JSON-RPC 2.0 + legacy dialect, batch requests,
   `torrent-get` `format:"table"`, `session-get` `fields` filter.
-  Field inventory: `docs/rpc-parity.md` (81 `torrent-get`, 62
-  `session-get`, 52 `session-set` fields).
+  Field inventory: `docs/rpc-parity.md` (79 of 81 upstream
+  `torrent-get` fields plus legacy extras; 79 `session-get` — all 62
+  upstream plus 17 extras; all 52 upstream `session-set` keys plus
+  `settings.json`-only keys).
 - **Queues and limits.** Own download/seed queues drive
   `queue_position` and statuses 3/5 (`queue-move-*`,
-  `torrent-start-now`); a 15 s sweep enforces seed ratio / idle limits
-  (session / global / per-torrent modes). Bandwidth groups, alt-speed
-  schedule, `script_torrent_*`, `default-trackers`, incomplete-dir
-  move on completion.
+  `torrent-start-now`); `ids="recently-active"` returns a `removed`
+  hash list (capped at 32, drained on poll). A 15 s sweep enforces
+  seed ratio / idle limits (session / global / per-torrent modes).
+  Bandwidth groups, alt-speed schedule, `script_torrent_*`,
+  `default-trackers`, incomplete-dir move on completion.
 - **Resume and config.** One Transmission-format `resume/` (including
   the 16 KiB `blocks` bitfield), `.torrent` copies mirrored into
   `torrents/`, legacy upstream resumes restored on first start, and
@@ -70,13 +73,14 @@ second one reads the same `resume/` and continues without re-checking.
 - **GUI last.** Qt/Gtk/web front-ends on top of the RPC daemon.
 - **Packaging.** Arch only so far: Windows installer, `.deb`/`.rpm`,
   macOS.
-- **Small RPC gaps.** `recently-active` returns all torrents (no
-  removed list yet); `port-test` probes 8.8.8.8:53 instead of a real
+- **Small RPC gaps.** `port-test` probes 8.8.8.8:53 instead of a real
   NAT echo.
 - **Approximate fields** where libtorrent has no direct equivalent:
   `metadata_percent_complete` is binary (0.0/1.0 for magnets),
-  `error`/`error_string`, `eta_idle`, some `peers_from` sources and
-  `webseeds_ex` rates.
+  `error`/`error_string`, some `peers_from` sources and
+  `webseeds_ex` rates. `eta_idle` and `primary_mime_type` are not
+  emitted yet; `bandwidth_priority` and
+  `sequential_download_from_piece` are stored but have no effect yet.
 - **Performance tuning** for very large libraries (thousands of
   torrents): `trackerStats` payload is still the heaviest field.
 
@@ -106,4 +110,5 @@ Settings-only build (no libtorrent): `-DENABLE_LIBTORRENT=OFF`.
 `~/.config/transmission-daemon` on Linux, `%APPDATA%\transmission\daemon`
 on Windows) or in the directory given by `--config-dir`. Use the same
 config dir as upstream Transmission to share torrents, resume data and
-settings between the two daemons.
+settings between the two daemons. Per-key implementation status is
+tracked in `docs/settings-parity.md`.

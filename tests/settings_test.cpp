@@ -106,6 +106,22 @@ void test_file_round_trip()
     std::cout << "file round-trip OK\n";
 }
 
+void test_cache_size_alias()
+{
+    // "cache-size-mb" (upstream / GUI spelling) is the effective
+    // cache size; "cache-size-mib" is only a fallback.
+    Settings s;
+    s.load_from_json(nlohmann::json::parse(R"({"cache-size-mb": 3072, "cache-size-mib": 4})"));
+    assert(s.cache_size_mib == 3072);
+    auto const dumped = s.to_json();
+    assert(dumped["cache-size-mb"] == 3072);
+    assert(dumped["cache-size-mib"] == 3072);
+    Settings mib_only;
+    mib_only.load_from_json(nlohmann::json::parse(R"({"cache-size-mib": 16})"));
+    assert(mib_only.cache_size_mib == 16);
+    std::cout << "cache-size alias OK\n";
+}
+
 } // namespace
 
 int main()
@@ -114,6 +130,7 @@ int main()
     test_load_and_round_trip();
     test_missing_keys_keep_defaults_and_bad_types_ignored();
     test_file_round_trip();
+    test_cache_size_alias();
     std::cout << "all settings tests passed\n";
     return 0;
 }

@@ -90,13 +90,13 @@
 //   recheck_progress, size_when_done, desired_available,
 //   peers_sending_to_us, peers_getting_from_us, seconds_downloading,
 //   seconds_seeding, done_date, honors_session_limits,
-//   sequential_download, peers, trackers, tracker_stats,
-//   tracker_list, files, file_stats, file_count, priorities, wanted,
-//   bytes_completed, peers_from, webseeds, webseeds_ex,
-//   webseeds_sending_to_us, magnet_link, manual_announce_time.
-// Omitted (see docs/rpc-parity.md): first_seen, torrent_file,
-// start_date, edit_date, eta_idle, have_unchecked, source, and
-// seed_ratio / seed_idle enforcement (stored, not swept yet).
+//   sequential_download, sequential_download_from_piece, peers,
+//   trackers, tracker_stats, tracker_list, files, file_stats,
+//   file_count, priorities, wanted, bytes_completed, peers_from,
+//   webseeds, webseeds_ex, webseeds_sending_to_us, magnet_link,
+//   manual_announce_time, edit_date, start_date, source, torrent_file,
+//   pieces, have_unchecked. 79 of the 81 upstream fields; omitted
+//   (see docs/rpc-parity.md): eta_idle, primary_mime_type.
 // Nested objects are built from handle.trackers() (2.0.16 has no
 // get_tracker_info()), get_peer_info(), file_progress() and
 // get_file_priorities(); see rpc_fields.cpp notes.
@@ -126,7 +126,7 @@ nlohmann::json torrent_get_json(
 //   threshold, alt-speed-* (7), download-queue-enabled,
 //   seed-queue-enabled, incomplete-dir (+enabled), lpd-enabled,
 //   pex-enabled, port-forwarding-enabled, blocklist-enabled /
-//   blocklist-size (0, no loaded list yet) / blocklist-url,
+//   blocklist-size (count passed in) / blocklist-url,
 //   message-level, umask, idle-seeding-limit (+enabled),
 //   rename-partial-files, reqq, sequential-download,
 //   start-added-torrents, trash-original-torrent-files,

@@ -160,7 +160,18 @@ void Settings::load_from_json(nlohmann::json const& doc)
 
     // Session settings (numbers).
     take_double(doc, "seed-ratio-limit", seed_ratio_limit);
-    take_uint(doc, "cache-size-mib", cache_size_mib);
+    // The disk-cache size (RAM cache for blocks read while seeding).
+    // Upstream / the GUI spell it "cache-size-mb"; older files may
+    // carry "cache-size-mib". The -mb spelling wins when both are
+    // present (it is the one users actually edit).
+    if (auto const mb = doc.find("cache-size-mb"); mb != doc.end() && mb->is_number_unsigned())
+    {
+        cache_size_mib = static_cast<std::uint32_t>(mb->get<std::uint64_t>());
+    }
+    else
+    {
+        take_uint(doc, "cache-size-mib", cache_size_mib);
+    }
     take_uint(doc, "download-queue-size", download_queue_size);
     take_uint(doc, "peer-limit-global", peer_limit_global);
     take_uint(doc, "peer-limit-per-torrent", peer_limit_per_torrent);
@@ -256,6 +267,9 @@ nlohmann::json Settings::to_json() const
     set("bind-address-ipv6", bind_address_ipv6);
     set("blocklist-enabled", blocklist_enabled);
     set("blocklist-url", blocklist_url);
+    // Write both spellings with the same value so upstream and the
+    // GUI both see the cache size they edit.
+    set("cache-size-mb", cache_size_mib);
     set("cache-size-mib", cache_size_mib);
     set("default-trackers", default_trackers);
     set("dht-enabled", dht_enabled);
