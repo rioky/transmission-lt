@@ -1,12 +1,15 @@
 [Unit]
 Description=Transmission-compatible RPC daemon (libtorrent)
+# One shared config dir with the upstream daemon, but never both
+# at once: enabling one stops the other.
+Conflicts=transmission-daemon.service
 Wants=network-online.target
-After=network-online.target
+After=network-online.target transmission-daemon.service
 Documentation=https://git.rioky.net/Reki/transmission-lt
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/transmission-lt --config-dir %h/.config/transmission-lt
+ExecStart=/usr/bin/transmission-lt --config-dir %h/.config/transmission-daemon
 Restart=on-failure
 RestartSec=5
 Slice=background.slice
