@@ -58,10 +58,6 @@ std::int64_t now_epoch_seconds()
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-// Defined further down with append_default_trackers(); declared here
-// because set_settings() (above it) re-applies default_trackers.
-std::vector<std::string> default_tracker_urls(Settings const& settings);
-
 int clamp_to_int(std::int64_t value)
 {
     return static_cast<int>(std::clamp<std::int64_t>(
@@ -441,6 +437,29 @@ bool ends_with_part(std::string const& path)
 }
 
 } // namespace
+
+// Parses settings.default_trackers (tiered text, blank line between
+// tiers) into plain URLs, dropping blanks and non-URLs. Defined here,
+// above set_settings(), which re-applies default_trackers.
+std::vector<std::string> default_tracker_urls(Settings const& settings)
+{
+    std::vector<std::string> urls;
+    if (settings.default_trackers.empty())
+    {
+        return urls;
+    }
+    std::istringstream in(settings.default_trackers);
+    std::string line;
+    while (std::getline(in, line))
+    {
+        std::string const url = trim_copy(line);
+        if (!url.empty() && url.find("://") != std::string::npos)
+        {
+            urls.push_back(url);
+        }
+    }
+    return urls;
+}
 
 TorrentStore::TorrentStore(Engine& engine, Settings const& settings,
                            std::filesystem::path resume_dir)
@@ -920,28 +939,6 @@ std::optional<int> TorrentStore::existing_id_for_hash(libtorrent::sha1_hash cons
         }
     }
     return std::nullopt;
-}
-
-// Parses settings.default_trackers (tiered text, blank line between
-// tiers) into plain URLs, dropping blanks and non-URLs.
-std::vector<std::string> default_tracker_urls(Settings const& settings)
-{
-    std::vector<std::string> urls;
-    if (settings.default_trackers.empty())
-    {
-        return urls;
-    }
-    std::istringstream in(settings.default_trackers);
-    std::string line;
-    while (std::getline(in, line))
-    {
-        std::string const url = trim_copy(line);
-        if (!url.empty() && url.find("://") != std::string::npos)
-        {
-            urls.push_back(url);
-        }
-    }
-    return urls;
 }
 
 // Appends settings.default_trackers (tiered text) to params.trackers,
