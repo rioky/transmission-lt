@@ -350,7 +350,7 @@ are `settings.json`-only keys. The upstream 62:
 | `trash_original_torrent_files` | bool | own state | easy: delete `.torrent` after add |
 | `units` | object | constant | trivial: `speed_units`/`size_units`/`memory_units` arrays + `*_bytes` bases (1000 vs 1024); getter-only |
 | `utp_enabled` | bool | derived from `preferred_transports` | easy: deprecated |
-| `version` | string | constant | trivial: `"transmission-lt 0.2.0"`; getter-only |
+| `version` | string | constant | trivial: `"transmission-lt 0.2.1"`; getter-only |
 | `script_torrent_added_enabled` | bool | own state | medium: run script on add alert |
 | `script_torrent_added_filename` | string | own state | medium: path to execute |
 | `script_torrent_done_enabled` | bool | own state | medium: run script on finish alert |

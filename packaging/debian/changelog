@@ -1,3 +1,11 @@
+transmission-lt (0.2.1-1) unstable; urgency=medium
+
+  * M37: meta registered before add_torrent, wanted-first file
+    priorities, UDP scrape protocol fixes in tests.
+  * M38: scrape running torrents, not only paused ones.
+
+ -- Reki <reki@nekolayer.net>  Tue, 29 Dec 2026 00:00:00 +0000
+
 transmission-lt (0.2.0-1) unstable; urgency=medium
 
   * scrape-paused-torrents-enabled, peer-congestion-algorithm,
