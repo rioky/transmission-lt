@@ -150,6 +150,13 @@ struct TrackerTimes
     std::int64_t scrape_peer_count = -1;
 };
 
+// Pure announce aggregation for TrackerTimes (see on_store_alert):
+// a new round flushes a pending error, a reply supersedes it, and
+// an error only pends until then. `now` is epoch seconds.
+void apply_announce_start(TrackerTimes& t, std::int64_t now);
+void apply_announce_reply(TrackerTimes& t, std::int64_t now, std::int64_t peers);
+void apply_announce_error(TrackerTimes& t, std::int64_t now, std::string const& result);
+
 // Lifetime base for session-stats: the totals folded in from all
 // previous sessions (loaded from stats.json in the resume dir).
 // cumulative_stats = current session totals + this base.

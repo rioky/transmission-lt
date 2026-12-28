@@ -29,6 +29,21 @@ Settings quiet_settings()
     return s;
 }
 
+// Base for make_settings_pack tests: specific (non-wildcard) binds
+// and a fixed peer port, so build_listen_interfaces() never needs
+// interface enumeration (except where a test clears the binds on
+// purpose). Everything else stays at upstream defaults unless a
+// test overrides it.
+Settings settings_pack_base()
+{
+    Settings s;
+    s.bind_address_ipv4 = "127.0.0.1";
+    s.bind_address_ipv6 = "::1";
+    s.peer_port_random_on_start = false;
+    s.peer_port = 51413;
+    return s;
+}
+
 void test_listen_interfaces()
 {
     Settings s;
@@ -313,6 +328,237 @@ void test_message_level_alert_mask()
     std::cout << "message-level alert_mask OK\n";
 }
 
+void test_settings_pack_encryption()
+{
+    auto check = [](std::string encryption, int expected_out, int expected_in) {
+        Settings s = settings_pack_base();
+        s.encryption = std::move(encryption);
+        auto const pack = make_settings_pack(s);
+        assert(pack.get_int(libtorrent::settings_pack::out_enc_policy) == expected_out);
+        assert(pack.get_int(libtorrent::settings_pack::in_enc_policy) == expected_in);
+        assert(pack.get_int(libtorrent::settings_pack::allowed_enc_level)
+               == static_cast<int>(libtorrent::settings_pack::pe_both));
+    };
+    check("required", static_cast<int>(libtorrent::settings_pack::pe_forced),
+          static_cast<int>(libtorrent::settings_pack::pe_forced));
+    check("tolerated", static_cast<int>(libtorrent::settings_pack::pe_disabled),
+          static_cast<int>(libtorrent::settings_pack::pe_enabled));
+    check("allowed", static_cast<int>(libtorrent::settings_pack::pe_enabled),
+          static_cast<int>(libtorrent::settings_pack::pe_enabled));
+    // Default ("preferred") and unknown spellings both fall back
+    // to pe_enabled in both directions.
+    check("preferred", static_cast<int>(libtorrent::settings_pack::pe_enabled),
+          static_cast<int>(libtorrent::settings_pack::pe_enabled));
+    check("bogus", static_cast<int>(libtorrent::settings_pack::pe_enabled),
+          static_cast<int>(libtorrent::settings_pack::pe_enabled));
+    std::cout << "settings-pack encryption OK\n";
+}
+
+void test_settings_pack_transports_and_discovery()
+{
+    // preferred_transports={"tcp"} disables uTP, enables TCP.
+    {
+        Settings s = settings_pack_base();
+        s.preferred_transports = { "tcp" };
+        auto const pack = make_settings_pack(s);
+        assert(!pack.get_bool(libtorrent::settings_pack::enable_outgoing_utp));
+        assert(!pack.get_bool(libtorrent::settings_pack::enable_incoming_utp));
+        assert(pack.get_bool(libtorrent::settings_pack::enable_outgoing_tcp));
+        assert(pack.get_bool(libtorrent::settings_pack::enable_incoming_tcp));
+    }
+    // utp_enabled=false disables uTP even with an empty
+    // preferred_transports (which disables nothing on its own);
+    // TCP stays enabled.
+    {
+        Settings s = settings_pack_base();
+        s.utp_enabled = false;
+        s.preferred_transports.clear();
+        auto const pack = make_settings_pack(s);
+        assert(!pack.get_bool(libtorrent::settings_pack::enable_outgoing_utp));
+        assert(!pack.get_bool(libtorrent::settings_pack::enable_incoming_utp));
+        assert(pack.get_bool(libtorrent::settings_pack::enable_outgoing_tcp));
+        assert(pack.get_bool(libtorrent::settings_pack::enable_incoming_tcp));
+    }
+    // Discovery / port forwarding map directly; port_forwarding is
+    // the combined UPnP + NAT-PMP switch.
+    {
+        Settings s = settings_pack_base();
+        s.dht_enabled = true;
+        s.lpd_enabled = false;
+        s.port_forwarding_enabled = true;
+        auto const pack = make_settings_pack(s);
+        assert(pack.get_bool(libtorrent::settings_pack::enable_dht));
+        assert(!pack.get_bool(libtorrent::settings_pack::enable_lsd));
+        assert(pack.get_bool(libtorrent::settings_pack::enable_upnp));
+        assert(pack.get_bool(libtorrent::settings_pack::enable_natpmp));
+    }
+    {
+        Settings s = settings_pack_base();
+        s.dht_enabled = false;
+        s.lpd_enabled = false;
+        s.port_forwarding_enabled = false;
+        auto const pack = make_settings_pack(s);
+        assert(!pack.get_bool(libtorrent::settings_pack::enable_dht));
+        assert(!pack.get_bool(libtorrent::settings_pack::enable_lsd));
+        assert(!pack.get_bool(libtorrent::settings_pack::enable_upnp));
+        assert(!pack.get_bool(libtorrent::settings_pack::enable_natpmp));
+    }
+    std::cout << "settings-pack transports and discovery OK\n";
+}
+
+void test_settings_pack_limits()
+{
+    Settings s = settings_pack_base();
+    s.peer_limit_global = 123;
+    s.reqq = 4567;
+    s.peer_socket_diffserv = 0x20;
+    s.ratio_limit_enabled = true;
+    s.seed_ratio_limit = 2.0;
+    s.cache_size_mib = 16;
+    s.sleep_per_seconds_during_verify = 250;
+    auto const pack = make_settings_pack(s);
+    assert(pack.get_int(libtorrent::settings_pack::connections_limit) == 123);
+    assert(pack.get_int(libtorrent::settings_pack::max_out_request_queue) == 4567);
+    assert(pack.get_int(libtorrent::settings_pack::max_allowed_in_request_queue) == 4567);
+    assert(pack.get_int(libtorrent::settings_pack::peer_dscp) == 0x20);
+    // Ratio is a percentage: 2.0 -> 200.
+    assert(pack.get_int(libtorrent::settings_pack::share_ratio_limit) == 200);
+#if defined(TORRENT_ABI_VERSION) && (TORRENT_ABI_VERSION == 1)
+    // cache_size is in 16 KiB blocks: 16 MiB * 64 == 1024.
+    assert(pack.get_int(libtorrent::settings_pack::cache_size) == 1024);
+    assert(pack.get_int(libtorrent::settings_pack::file_checks_delay_per_block) == 250);
+#endif
+
+    // Disabled ratio limit: libtorrent's -1 "no limit" convention.
+    s.ratio_limit_enabled = false;
+    assert(make_settings_pack(s).get_int(libtorrent::settings_pack::share_ratio_limit) == -1);
+    std::cout << "settings-pack limits OK\n";
+}
+
+void test_settings_pack_proxy()
+{
+    using sp = libtorrent::settings_pack;
+    // socks5 with userinfo: proxy_type is the authenticated variant.
+    {
+        Settings s = settings_pack_base();
+        s.proxy_url = "socks5://user:pass@proxy.example:1080";
+        auto const pack = make_settings_pack(s);
+        assert(pack.get_str(sp::proxy_hostname) == "proxy.example");
+        assert(pack.get_str(sp::proxy_username) == "user");
+        assert(pack.get_str(sp::proxy_password) == "pass");
+        assert(pack.get_int(sp::proxy_port) == 1080);
+        assert(pack.get_int(sp::proxy_type) == static_cast<int>(sp::socks5_pw));
+        assert(!pack.get_bool(sp::proxy_hostnames));
+    }
+    // socks5h resolves hostnames via the proxy; default port 1080.
+    {
+        Settings s = settings_pack_base();
+        s.proxy_url = "socks5h://proxy.example";
+        auto const pack = make_settings_pack(s);
+        assert(pack.get_str(sp::proxy_hostname) == "proxy.example");
+        assert(pack.get_int(sp::proxy_port) == 1080);
+        assert(pack.get_int(sp::proxy_type) == static_cast<int>(sp::socks5));
+        assert(pack.get_bool(sp::proxy_hostnames));
+    }
+    // Plain http proxy: default port 80.
+    {
+        Settings s = settings_pack_base();
+        s.proxy_url = "http://proxy.example";
+        auto const pack = make_settings_pack(s);
+        assert(pack.get_str(sp::proxy_hostname) == "proxy.example");
+        assert(pack.get_int(sp::proxy_port) == 80);
+        assert(pack.get_int(sp::proxy_type) == static_cast<int>(sp::http));
+    }
+    // No proxy (proxy_url unset): none / 0 / empty hostname.
+    {
+        Settings s = settings_pack_base();
+        auto const pack = make_settings_pack(s);
+        assert(pack.get_int(sp::proxy_type) == static_cast<int>(sp::none));
+        assert(pack.get_int(sp::proxy_port) == 0);
+        assert(pack.get_str(sp::proxy_hostname).empty());
+        assert(pack.get_str(sp::proxy_username).empty());
+        assert(pack.get_str(sp::proxy_password).empty());
+    }
+    std::cout << "settings-pack proxy OK\n";
+}
+
+void test_settings_pack_rate_limits()
+{
+    // Normal limits: KiB/s -> bytes/s (*1024), via make_settings_pack
+    // (which applies them through apply_alt_speed).
+    {
+        Settings s = settings_pack_base();
+        s.speed_limit_up_enabled = true;
+        s.speed_limit_up = 100;
+        s.speed_limit_down_enabled = true;
+        s.speed_limit_down = 200;
+        auto const pack = make_settings_pack(s);
+        assert(pack.get_int(libtorrent::settings_pack::upload_rate_limit) == 102400);
+        assert(pack.get_int(libtorrent::settings_pack::download_rate_limit) == 204800);
+    }
+    // Disabled normal limits: 0 (unlimited), values ignored.
+    {
+        Settings s = settings_pack_base();
+        s.speed_limit_up_enabled = false;
+        s.speed_limit_up = 100;
+        s.speed_limit_down_enabled = false;
+        s.speed_limit_down = 200;
+        auto const pack = make_settings_pack(s);
+        assert(pack.get_int(libtorrent::settings_pack::upload_rate_limit) == 0);
+        assert(pack.get_int(libtorrent::settings_pack::download_rate_limit) == 0);
+    }
+    // Alt-speed enabled, schedule off (alt_speed_time_enabled stays
+    // false): alt values win over the normal limits.
+    {
+        Settings s = settings_pack_base();
+        s.speed_limit_up_enabled = true;
+        s.speed_limit_up = 100;
+        s.speed_limit_down_enabled = true;
+        s.speed_limit_down = 200;
+        s.alt_speed_enabled = true;
+        s.alt_speed_time_enabled = false;
+        s.alt_speed_up = 10;
+        s.alt_speed_down = 20;
+        auto const pack = make_settings_pack(s);
+        assert(pack.get_int(libtorrent::settings_pack::upload_rate_limit) == 10240);
+        assert(pack.get_int(libtorrent::settings_pack::download_rate_limit) == 20480);
+    }
+    std::cout << "settings-pack rate limits OK\n";
+}
+
+void test_settings_pack_announce_ip_and_outgoing()
+{
+    // announce_ip is forwarded only when enabled and non-empty.
+    {
+        Settings s = settings_pack_base();
+        s.announce_ip_enabled = true;
+        s.announce_ip = "203.0.113.9";
+        assert(make_settings_pack(s).get_str(libtorrent::settings_pack::announce_ip)
+               == "203.0.113.9");
+    }
+    {
+        Settings s = settings_pack_base();
+        s.announce_ip_enabled = false;
+        s.announce_ip = "203.0.113.9";
+        assert(make_settings_pack(s).get_str(libtorrent::settings_pack::announce_ip).empty());
+    }
+    // Base binds pin outgoing_interfaces in IPv4,IPv6 order.
+    {
+        Settings s = settings_pack_base();
+        assert(make_settings_pack(s).get_str(libtorrent::settings_pack::outgoing_interfaces)
+               == "127.0.0.1,::1");
+    }
+    // Empty binds: no pinning (listen_interfaces enumeration is
+    // the only place that touches the network interfaces here).
+    {
+        Settings s = settings_pack_base();
+        s.bind_address_ipv4.clear();
+        s.bind_address_ipv6.clear();
+        assert(make_settings_pack(s).get_str(libtorrent::settings_pack::outgoing_interfaces).empty());
+    }
+    std::cout << "settings-pack announce_ip and outgoing OK\n";
+}
+
 } // namespace
 
 int main()
@@ -329,6 +575,12 @@ int main()
     test_random_port_in_range();
     test_peer_congestion_algorithm();
     test_message_level_alert_mask();
+    test_settings_pack_encryption();
+    test_settings_pack_transports_and_discovery();
+    test_settings_pack_limits();
+    test_settings_pack_proxy();
+    test_settings_pack_rate_limits();
+    test_settings_pack_announce_ip_and_outgoing();
     std::cout << "all engine tests passed\n";
     return 0;
 }

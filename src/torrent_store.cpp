@@ -463,6 +463,51 @@ bool is_local_only_address(libtorrent::address const& addr)
     return false;
 }
 
+void apply_announce_start(TrackerTimes& t, std::int64_t now)
+{
+    // A new round starting means the previous round's sockets have
+    // all finished: flush a pending error that no reply superseded,
+    // so it becomes the round's outcome (keeping its own time as
+    // announce_last); the new round only moves announce_start.
+    // With no pending error, the start is also the last activity.
+    if (!t.announce_pending_result.empty())
+    {
+        t.announce_last = t.announce_pending_time;
+        t.announce_succeeded = false;
+        t.announce_result = t.announce_pending_result;
+        t.announce_pending_result.clear();
+        t.announce_pending_time = 0;
+        t.announce_start = now;
+    }
+    else
+    {
+        t.announce_start = now;
+        t.announce_last = now;
+    }
+}
+
+void apply_announce_reply(TrackerTimes& t, std::int64_t now, std::int64_t peers)
+{
+    t.announce_last = now;
+    t.announce_succeeded = true;
+    t.announce_result = "Success";
+    t.announce_peer_count = peers;
+    t.announce_pending_result.clear();
+    t.announce_pending_time = 0;
+}
+
+void apply_announce_error(TrackerTimes& t, std::int64_t now, std::string const& result)
+{
+    // Only pend the error: a reply from another socket in this round
+    // may still supersede it, and the next announce round flushes it
+    // if no reply arrived. The current outcome is left untouched.
+    if (!result.empty())
+    {
+        t.announce_pending_result = result;
+        t.announce_pending_time = now;
+    }
+}
+
 // Parses settings.default_trackers (tiered text, blank line between
 // tiers) into plain URLs, dropping blanks and non-URLs. Defined here,
 // above set_settings(), which re-applies default_trackers.
@@ -3099,30 +3144,13 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
     if (auto const* a = lt::alert_cast<lt::tracker_announce_alert>(alert))
     {
         record(a, [](TrackerTimes& t) {
-            // A new round starting means the previous round's sockets
-            // have all finished: flush a pending error that no reply
-            // superseded, so it becomes the round's outcome.
-            if (!t.announce_pending_result.empty())
-            {
-                t.announce_last = t.announce_pending_time;
-                t.announce_succeeded = false;
-                t.announce_result = t.announce_pending_result;
-                t.announce_pending_result.clear();
-                t.announce_pending_time = 0;
-            }
-            t.announce_start = now_epoch_seconds();
-            t.announce_last = t.announce_start;
+            apply_announce_start(t, now_epoch_seconds());
         });
     }
     else if (auto const* a = lt::alert_cast<lt::tracker_reply_alert>(alert))
     {
         record(a, [peers = a->num_peers](TrackerTimes& t) {
-            t.announce_last = now_epoch_seconds();
-            t.announce_succeeded = true;
-            t.announce_result = "Success";
-            t.announce_peer_count = peers;
-            t.announce_pending_result.clear();
-            t.announce_pending_time = 0;
+            apply_announce_reply(t, now_epoch_seconds(), peers);
         });
     }
     else if (auto const* a = lt::alert_cast<lt::tracker_error_alert>(alert))
@@ -3152,11 +3180,7 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
             std::string result = (reason != nullptr && reason[0] != '\0')
                 ? std::string(reason) : a->error.message();
             record(a, [result](TrackerTimes& t) {
-                if (!result.empty())
-                {
-                    t.announce_pending_result = result;
-                    t.announce_pending_time = now_epoch_seconds();
-                }
+                apply_announce_error(t, now_epoch_seconds(), result);
             });
         }
     }

@@ -324,6 +324,85 @@ void test_is_local_only_address()
     std::cout << "is_local_only_address OK\n";
 }
 
+void test_announce_aggregation()
+{
+    // Error then reply: the error only pends; the reply supersedes it.
+    {
+        TrackerTimes t;
+        apply_announce_error(t, 100, "Network is unreachable");
+        assert(t.announce_pending_result == "Network is unreachable");
+        assert(t.announce_pending_time == 100);
+        assert(t.announce_last == 0);
+        assert(!t.announce_succeeded);
+        assert(t.announce_result.empty());
+
+        apply_announce_reply(t, 200, 19);
+        assert(t.announce_result == "Success");
+        assert(t.announce_succeeded);
+        assert(t.announce_peer_count == 19);
+        assert(t.announce_pending_result.empty());
+        assert(t.announce_pending_time == 0);
+        assert(t.announce_last == 200);
+    }
+    // Error then next round: the start flushes the pending error,
+    // keeping its time as announce_last while starting a new round.
+    {
+        TrackerTimes t;
+        apply_announce_error(t, 100, "boom");
+        apply_announce_start(t, 300);
+        assert(t.announce_result == "boom");
+        assert(!t.announce_succeeded);
+        assert(t.announce_last == 100);
+        assert(t.announce_start == 300);
+        assert(t.announce_pending_result.empty());
+        assert(t.announce_pending_time == 0);
+    }
+    // Empty error result is ignored.
+    {
+        TrackerTimes t;
+        apply_announce_error(t, 100, "");
+        assert(t.announce_pending_result.empty());
+        assert(t.announce_pending_time == 0);
+        assert(t.announce_last == 0);
+        assert(t.announce_result.empty());
+    }
+    // Reply then error: the error only pends; the Success outcome
+    // stands until the next announce_start flushes it.
+    {
+        TrackerTimes t;
+        apply_announce_reply(t, 200, 5);
+        assert(t.announce_result == "Success");
+        assert(t.announce_succeeded);
+
+        apply_announce_error(t, 250, "later boom");
+        assert(t.announce_pending_result == "later boom");
+        assert(t.announce_pending_time == 250);
+        assert(t.announce_last == 200);
+        assert(t.announce_succeeded);
+        assert(t.announce_result == "Success");
+
+        apply_announce_start(t, 300);
+        assert(t.announce_result == "later boom");
+        assert(!t.announce_succeeded);
+        assert(t.announce_last == 250);
+        assert(t.announce_start == 300);
+        assert(t.announce_pending_result.empty());
+        assert(t.announce_pending_time == 0);
+    }
+    // Announce start with no pending error just sets start/last.
+    {
+        TrackerTimes t;
+        apply_announce_start(t, 400);
+        assert(t.announce_start == 400);
+        assert(t.announce_last == 400);
+        assert(!t.announce_succeeded);
+        assert(t.announce_result.empty());
+        assert(t.announce_pending_result.empty());
+        assert(t.announce_pending_time == 0);
+    }
+    std::cout << "announce_aggregation OK\n";
+}
+
 void test_rpc_round_trip()
 {
     auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-rpc-cfg";
@@ -2111,6 +2190,7 @@ int main()
     }
 #endif
     test_is_local_only_address();
+    test_announce_aggregation();
     test_rpc_round_trip();
     test_m3();
     test_m4();
