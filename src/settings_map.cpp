@@ -597,14 +597,21 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
     // effect when the pack is applied; changing it on a live session
     // re-opens the sockets.
     pack.set_str(libtorrent::settings_pack::listen_interfaces, build_listen_interfaces(settings));
-    // Pin outgoing TCP connections to the same addresses. Always set
-    // (empty when both binds are empty) so un-setting both bind
-    // addresses clears a previous pinning instead of leaving it.
+    // Pin outgoing TCP connections to the same addresses. Only
+    // specific (non-wildcard) binds pin anything: "0.0.0.0" / "::" are
+    // upstream's spelling of "all interfaces", and pinning them made
+    // libtorrent bind IPv4 peers to an IPv6 socket (and vice versa) on
+    // every other attempt, which failed instantly. Empty leaves the
+    // kernel route to pick the source address. Always set (empty
+    // included) so un-setting both bind addresses clears a previous
+    // pinning instead of leaving it.
     {
         std::string outgoing;
         for (auto const* address : { &settings.bind_address_ipv4, &settings.bind_address_ipv6 })
         {
-            if (!address->empty())
+            bool const wildcard = is_wildcard_bind(*address,
+                address == &settings.bind_address_ipv6);
+            if (!wildcard)
             {
                 if (!outgoing.empty())
                 {

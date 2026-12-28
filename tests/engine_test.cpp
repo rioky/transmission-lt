@@ -556,6 +556,15 @@ void test_settings_pack_announce_ip_and_outgoing()
         s.bind_address_ipv6.clear();
         assert(make_settings_pack(s).get_str(libtorrent::settings_pack::outgoing_interfaces).empty());
     }
+    // Wildcard binds ("0.0.0.0" / "::", upstream's all-interfaces
+    // spelling) pin nothing either: pinning them made every other
+    // outgoing attempt bind to the wrong address family.
+    {
+        Settings s = settings_pack_base();
+        s.bind_address_ipv4 = "0.0.0.0";
+        s.bind_address_ipv6 = "::";
+        assert(make_settings_pack(s).get_str(libtorrent::settings_pack::outgoing_interfaces).empty());
+    }
     std::cout << "settings-pack announce_ip and outgoing OK\n";
 }
 
