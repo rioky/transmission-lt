@@ -13,6 +13,8 @@ inline constexpr Socket kInvalidSocket = INVALID_SOCKET;
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 using Socket = int;
@@ -417,9 +419,11 @@ HttpResponse HttpResponse::json(nlohmann::json const& doc, int status)
     return response;
 }
 
-HttpServer::HttpServer(int port, std::string bind_address, Handler handler)
+HttpServer::HttpServer(int port, std::string bind_address, Handler handler,
+                       std::uint32_t socket_mode)
     : port_(port)
     , bind_address_(std::move(bind_address))
+    , socket_mode_(socket_mode)
     , handler_(std::move(handler))
 {
     if (port < 0 || port > 65535)
@@ -450,7 +454,12 @@ void HttpServer::start()
     wsa_acquire();
 #endif
 
+#if defined(_WIN32)
     Socket socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+    Socket socket = ::socket(use_unix_socket() ? AF_UNIX : AF_INET, SOCK_STREAM,
+                             use_unix_socket() ? 0 : IPPROTO_TCP);
+#endif
     if (socket == kInvalidSocket)
     {
 #if defined(_WIN32)
@@ -461,40 +470,78 @@ void HttpServer::start()
 
     try
     {
-        int const reuse = 1;
-        if (::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char const*>(&reuse), sizeof(reuse)) != 0)
+#if !defined(_WIN32)
+        if (use_unix_socket())
         {
-            throw std::runtime_error("setsockopt(SO_REUSEADDR) failed: " + last_error_string());
+            // AF_UNIX: clear any stale socket file from a previous
+            // run first (bind() would fail on it), then bind,
+            // listen and set the configured permission bits.
+            ::unlink(bind_address_.c_str());
+            sockaddr_un address{};
+            address.sun_family = AF_UNIX;
+            if (bind_address_.size() >= sizeof(address.sun_path))
+            {
+                throw std::runtime_error("unix socket path too long: " + bind_address_);
+            }
+            std::strncpy(address.sun_path, bind_address_.c_str(), sizeof(address.sun_path) - 1);
+            if (::bind(socket, reinterpret_cast<sockaddr const*>(&address), sizeof(address)) != 0)
+            {
+                throw std::runtime_error("bind() failed: " + last_error_string());
+            }
+            if (::listen(socket, kListenBacklog) != 0)
+            {
+                throw std::runtime_error("listen() failed: " + last_error_string());
+            }
+            if (::chmod(bind_address_.c_str(), static_cast<mode_t>(socket_mode_ & 07777)) != 0)
+            {
+                throw std::runtime_error("chmod() failed: " + last_error_string());
+            }
+            actual_port_ = 0; // no TCP port in unix-socket mode
         }
+        else
+#endif
+        {
+            int const reuse = 1;
+            if (::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char const*>(&reuse), sizeof(reuse)) != 0)
+            {
+                throw std::runtime_error("setsockopt(SO_REUSEADDR) failed: " + last_error_string());
+            }
 
-        std::string const bind_address = bind_address_.empty() ? "0.0.0.0" : bind_address_;
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_port = htons(static_cast<std::uint16_t>(port_));
-        if (::inet_pton(AF_INET, bind_address.c_str(), &address.sin_addr) != 1)
-        {
-            throw std::runtime_error("invalid bind address: " + bind_address);
-        }
-        if (::bind(socket, reinterpret_cast<sockaddr const*>(&address), sizeof(address)) != 0)
-        {
-            throw std::runtime_error("bind() failed: " + last_error_string());
-        }
-        if (::listen(socket, kListenBacklog) != 0)
-        {
-            throw std::runtime_error("listen() failed: " + last_error_string());
-        }
+            std::string const bind_address = bind_address_.empty() ? "0.0.0.0" : bind_address_;
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(static_cast<std::uint16_t>(port_));
+            if (::inet_pton(AF_INET, bind_address.c_str(), &address.sin_addr) != 1)
+            {
+                throw std::runtime_error("invalid bind address: " + bind_address);
+            }
+            if (::bind(socket, reinterpret_cast<sockaddr const*>(&address), sizeof(address)) != 0)
+            {
+                throw std::runtime_error("bind() failed: " + last_error_string());
+            }
+            if (::listen(socket, kListenBacklog) != 0)
+            {
+                throw std::runtime_error("listen() failed: " + last_error_string());
+            }
 
-        sockaddr_in bound{};
-        socklen_t bound_length = sizeof(bound);
-        if (::getsockname(socket, reinterpret_cast<sockaddr*>(&bound), &bound_length) != 0)
-        {
-            throw std::runtime_error("getsockname() failed: " + last_error_string());
+            sockaddr_in bound{};
+            socklen_t bound_length = sizeof(bound);
+            if (::getsockname(socket, reinterpret_cast<sockaddr*>(&bound), &bound_length) != 0)
+            {
+                throw std::runtime_error("getsockname() failed: " + last_error_string());
+            }
+            actual_port_ = ntohs(bound.sin_port);
         }
-        actual_port_ = ntohs(bound.sin_port);
     }
     catch (...)
     {
         close_socket(socket);
+#if !defined(_WIN32)
+        if (use_unix_socket())
+        {
+            ::unlink(bind_address_.c_str());
+        }
+#endif
 #if defined(_WIN32)
         wsa_release();
 #endif
@@ -512,6 +559,12 @@ void HttpServer::start()
     {
         running_.store(false);
         close_socket(socket);
+#if !defined(_WIN32)
+        if (use_unix_socket())
+        {
+            ::unlink(bind_address_.c_str());
+        }
+#endif
         listen_socket_ = kInvalidSocket;
         actual_port_ = 0;
 #if defined(_WIN32)
@@ -519,6 +572,15 @@ void HttpServer::start()
 #endif
         throw;
     }
+}
+
+bool HttpServer::use_unix_socket() const
+{
+#if defined(_WIN32)
+    return false; // '/' paths stay TCP (and fail inet_pton) on Windows
+#else
+    return !bind_address_.empty() && bind_address_.front() == '/';
+#endif
 }
 
 void HttpServer::stop()
@@ -582,6 +644,14 @@ void HttpServer::stop()
         }
     }
 
+#if !defined(_WIN32)
+    if (use_unix_socket())
+    {
+        // Remove the socket file once the listen socket is closed
+        // and every worker has finished.
+        ::unlink(bind_address_.c_str());
+    }
+#endif
 #if defined(_WIN32)
     wsa_release();
 #endif

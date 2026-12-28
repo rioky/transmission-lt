@@ -58,6 +58,7 @@ struct TorrentMeta
     int peer_limit = 0; // as reported by the handle when unset
     bool has_peer_limit = false;
     // M8 state.
+    std::int64_t corrupt_ever = 0; // hash_failed_alert count, persisted in torrents.json
     std::int64_t edit_date = 0; // last torrent-set / add time (epoch)
     std::int64_t start_date = 0; // last start time (epoch), 0 if never
     std::string source; // "magnet" / "metainfo" / "file", "" on restore
@@ -172,6 +173,10 @@ public:
     TorrentStore(TorrentStore const&) = delete;
     TorrentStore& operator=(TorrentStore const&) = delete;
     void set_settings(Settings const& settings);
+    // Copy of the stored settings. Lets a caller pick up a value
+    // set_settings()/the constructor discovered (announce_ip) that
+    // was not in the Settings it passed in.
+    Settings settings() const;
     AddOutcome add_metainfo(std::vector<char> const& metainfo, bool paused,
                             std::optional<std::filesystem::path> save_path);
     AddOutcome add_magnet(std::string const& magnet_uri, bool paused,
@@ -311,6 +316,16 @@ public:
 private:
     void sweep_loop();
     void on_store_alert(libtorrent::alert const* alert);
+    // announce-ip discovery: when announce_ip_enabled and announce_ip
+    // is empty, fetch the public IP from ip_endpoints_ipv4 (falling
+    // back to ip_endpoints_ipv6) and adopt the first response that
+    // looks like an IP literal. The fetch runs outside mutex_ (network
+    // I/O); on a hit the stored copy is re-locked, updated and
+    // re-applied via engine_.apply_settings(). A failed/invalid fetch
+    // leaves announce_ip empty. Called from the constructor and from
+    // set_settings(), so turning the flag on (or clearing announce-ip)
+    // via session-set re-fetches instead of waiting for a restart.
+    void discover_announce_ip();
     // rename-partial-files (settings.rename_partial_files, default
     // true): libtorrent 2.0.16 has no incomplete_files_ext, so
     // TorrentStore emulates Transmission's ".part" suffix itself.

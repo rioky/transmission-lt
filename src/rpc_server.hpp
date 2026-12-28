@@ -47,9 +47,11 @@ public:
     RpcServer& operator=(RpcServer const&) = delete;
 
     // Creates the HttpServer from settings.rpc_port /
-    // settings.rpc_bind_address and starts it. No-op when already
-    // running. A rpc-port / rpc-bind-address change via session-set
-    // restarts the server.
+    // settings.rpc_bind_address / settings.rpc_socket_mode and
+    // starts it (a bind address starting with '/' on POSIX binds
+    // an AF_UNIX socket instead of TCP). No-op when already
+    // running. A rpc-port / rpc-bind-address / rpc-socket-mode
+    // change via session-set restarts the server.
     void start();
 
     // Stops the HttpServer (idempotent). The server object is kept
@@ -60,6 +62,7 @@ public:
 
     // Actual bound port (meaningful after start(); useful when
     // settings.rpc_port was 0 and the OS picked an ephemeral port).
+    // 0 in unix-socket mode (bind address starting with '/').
     int actual_port() const { return server_ ? server_->actual_port() : 0; }
 
     // The 32-hex-char session id generated at construction.

@@ -94,6 +94,9 @@ int main(int argc, char const* argv[])
 
     Engine engine(settings);
     TorrentStore store(engine, settings, config_dir / "resume");
+    // Pick up an announce-ip the store discovered at startup, so
+    // session-get reports it (and shutdown save keeps it).
+    settings = store.settings();
 
     std::unique_ptr<RpcServer> rpc;
     if (settings.rpc_enabled)

@@ -1,4 +1,7 @@
 #include <cassert>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -18,6 +21,8 @@ inline constexpr ClientSocket kInvalidClientSocket = INVALID_SOCKET;
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 using ClientSocket = int;
 inline constexpr ClientSocket kInvalidClientSocket = -1;
@@ -222,12 +227,124 @@ void test_destructor_stops_server()
     std::cout << "destructor stop OK\n";
 }
 
+#if !defined(_WIN32)
+
+// Connect to `path` over AF_UNIX, send `request`, read until EOF.
+// A 5 s receive timeout keeps a broken server from hanging the test.
+std::string raw_exchange_unix(std::filesystem::path const& path, std::string_view request)
+{
+    ClientSocket const socket = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(socket != kInvalidClientSocket);
+    timeval const timeout{5, 0};
+    ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char const*>(&timeout), sizeof(timeout));
+
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    assert(path.string().size() < sizeof(address.sun_path));
+    std::strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
+    assert(::connect(socket, reinterpret_cast<sockaddr const*>(&address), sizeof(address)) == 0);
+
+    assert(send_all_client(socket, request));
+
+    std::string response;
+    char chunk[4096];
+    while (true)
+    {
+        int const n = ::recv(socket, chunk, static_cast<int>(sizeof(chunk)), 0);
+        if (n > 0)
+        {
+            response.append(chunk, static_cast<std::size_t>(n));
+        }
+        else
+        {
+            break; // EOF (server used Connection: close) or error/timeout
+        }
+    }
+    close_client(socket);
+    return response;
+}
+
+void test_unix_socket()
+{
+    std::filesystem::path const path =
+        std::filesystem::temp_directory_path()
+        / ("transmission-lt-http-" + std::to_string(static_cast<long long>(::getpid())) + ".sock");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+
+    HttpServer::Handler handler = [](HttpRequest const& request) -> HttpResponse {
+        if (request.method == "POST" && request.path == "/transmission/rpc")
+        {
+            assert(request.headers.find("content-length") != request.headers.end());
+            return HttpResponse::json(
+                nlohmann::json{{"result", "success"}, {"marker", "http-server-unix-pong"}}, 200);
+        }
+        HttpResponse response;
+        response.status = 404;
+        response.body = "Not Found";
+        return response;
+    };
+
+    // A stale regular file at the path must be unlinked by start().
+    {
+        std::ofstream stale(path);
+        stale << "stale";
+    }
+    assert(std::filesystem::exists(path));
+
+    HttpServer server(0, path.string(), handler, 0750);
+    assert(!server.running());
+    assert(server.actual_port() == 0);
+
+    server.start();
+    assert(server.running());
+    assert(server.actual_port() == 0); // no TCP port in unix-socket mode
+
+    struct stat socket_stat{};
+    assert(::stat(path.c_str(), &socket_stat) == 0);
+    assert(S_ISSOCK(socket_stat.st_mode));
+    assert((socket_stat.st_mode & 0777) == 0750); // rpc_socket_mode chmod
+
+    auto const post = raw_exchange_unix(
+        path,
+        "POST /transmission/rpc HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    assert(contains(post, "HTTP/1.1 200"));
+    assert(contains(post, "Content-Type: application/json"));
+    assert(contains(post, "Connection: close"));
+    assert(contains(post, "http-server-unix-pong"));
+
+    server.stop();
+    assert(!server.running());
+    assert(!std::filesystem::exists(path)); // stop() removes the socket file
+    server.stop(); // idempotent
+    assert(!server.running());
+
+    // Re-starting on the same path binds a fresh socket.
+    server.start();
+    assert(server.running());
+    assert(std::filesystem::exists(path));
+    auto const again = raw_exchange_unix(
+        path,
+        "POST /transmission/rpc HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    assert(contains(again, "HTTP/1.1 200"));
+    assert(contains(again, "http-server-unix-pong"));
+    server.stop();
+    assert(!std::filesystem::exists(path));
+
+    std::cout << "unix socket OK\n";
+}
+
+#endif // !defined(_WIN32)
+
 } // namespace
 
 int main()
 {
     test_post_rpc_and_get_405();
     test_destructor_stops_server();
+#if !defined(_WIN32)
+    test_unix_socket();
+#endif
     std::cout << "all http_server tests passed\n";
     return 0;
 }

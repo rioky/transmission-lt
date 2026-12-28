@@ -13,7 +13,7 @@ Status legend:
 - **stored** — loaded, kept, reported by `session-get` / settable via
   `session-set`, but no runtime effect yet.
 
-84 known keys: 71 full, 5 approx, 6 stored (82 table rows; two keys share a row).
+84 known keys: 74 full, 5 approx, 3 stored (82 table rows; two keys share a row).
 
 **Spellings.** Upstream writes `settings.json` in two styles: Tr4
 (hyphenated keys, some values as ints) and Tr5 (snake_case keys).
@@ -51,8 +51,8 @@ snake_case and camelCase spellings, plus the same int forms;
 | `idle-seeding-limit-enabled` | `false` | full | sweep gate |
 | `incomplete-dir` | user Downloads | full | `save_path` until complete, then move |
 | `incomplete-dir-enabled` | `false` | full | incomplete-dir gate |
-| `ip-endpoints-ipv4` | `https://ip4.transmissionbt.com/` | stored | startup-only fetch (when `announce-ip` empty + enabled); no libtorrent equivalent |
-| `ip-endpoints-ipv6` | `https://ip6.transmissionbt.com/` | stored | startup-only fetch (when `announce-ip` empty + enabled); no libtorrent equivalent |
+| `ip-endpoints-ipv4` | `https://ip4.transmissionbt.com/` | full | fetch when `announce-ip` empty + enabled, at startup and on `session-set` (re-fetch); no libtorrent equivalent |
+| `ip-endpoints-ipv6` | `https://ip6.transmissionbt.com/` | full | fallback fetch when `announce-ip` empty + enabled, at startup and on `session-set` (re-fetch); no libtorrent equivalent |
 | `lpd-enabled` | `true` | full | `settings_map` → `enable_lsd` |
 | `message-level` | `info` | full | mapped onto `alert_mask` (off / critical / error / warn / info / trace) |
 | `peer-congestion-algorithm` | `""` | approx | no TCP knob (OS handles it); mapped onto `utp_gain_factor` (bbr/htcp/westwood 4, cubic 3, reno 2) |
@@ -109,13 +109,13 @@ snake_case and camelCase spellings, plus the same int forms;
 | `anti-brute-force-enabled` | `false` | full | pause after N failed logins per address |
 | `anti-brute-force-threshold` | 100 | full | failure count before the pause |
 | `rpc-authentication-required` | `false` | full | HTTP Basic auth gate |
-| `rpc-bind-address` | `0.0.0.0` | full | HTTP listen address |
+| `rpc-bind-address` | `0.0.0.0` | full | HTTP listen address; a filesystem path starting with `/` (POSIX) binds an `AF_UNIX` socket instead of TCP, `actual_port()` 0 |
 | `rpc-enabled` | `false` (daemon default: `true`) | full | whether the HTTP server starts |
 | `rpc-host-whitelist` | `""` | full | addresses / CIDR ranges / `*`, one per line |
 | `rpc-host-whitelist-enabled` | `true` | full | whitelist gate (empty list disables) |
 | `rpc-password` | `""` | full | plain or 40-char SHA1 hex digest |
 | `rpc-port` | 9091 | full | HTTP listen port (0 = ephemeral) |
-| `rpc-socket-mode` | `0750` | stored | HTTP only, no unix socket; octal string on load |
+| `rpc-socket-mode` | `0750` | full | `chmod()` on the unix socket only (POSIX); octal string on load; no effect on a TCP bind |
 | `rpc-url` | `/transmission/rpc` | full | prefix: `/transmission/` and `/transmission/rpc` both served |
 | `rpc-username` | `""` | full | HTTP Basic auth gate |
 | `rpc-whitelist` | `127.0.0.1,::1` | full | exact / CIDR / IPv4 wildcards (`192.168.1.*`) / `*` |
@@ -141,6 +141,3 @@ snake_case and camelCase spellings, plus the same int forms;
 
 1. `cache-size-mb` / `sleep-per-seconds-during-verify` — mapped but
    without a consumer in libtorrent 2.0.16; keep stored.
-2. `rpc-socket-mode` — HTTP only, no unix socket.
-3. `ip-endpoints-ipv4` / `-ipv6` — startup-only discovery, no runtime
-   re-fetch.

@@ -232,6 +232,50 @@ int transmission_status(libtorrent::torrent_status const& status, TorrentMeta co
                                                      : (meta.queued ? 3 : 4);
 }
 
+// Transmission error (approx): 0 ok, 5 while checking with a hash
+// failure, 6 for any other errc. libtorrent 2.0.16 torrent_status has
+// no dedicated hash-failure flag: a checking state with errc set, or
+// with counted hash failures (meta.corrupt_ever), is the proxy.
+int transmission_error(libtorrent::torrent_status const& status, TorrentMeta const& meta)
+{
+    bool const checking = status.state == libtorrent::torrent_status::checking_files
+        || status.state == libtorrent::torrent_status::checking_resume_data;
+    if (checking)
+    {
+        return status.errc != libtorrent::error_code{} || meta.corrupt_ever > 0 ? 5 : 0;
+    }
+    return status.errc != libtorrent::error_code{} ? 6 : 0;
+}
+
+// is_stalled: not paused, downloading / downloading_metadata, both
+// payload rates 0. With queue_stalled_enabled, also idle for at
+// least queue_stalled_minutes, from `last_activity` (the sweep's
+// last_activity_ baseline, converted to epoch seconds by the caller;
+// 0 = not seeded yet, so not stalled yet). Disabled / 0 minutes, or
+// no settings, keep the rates-only rule.
+bool is_stalled(libtorrent::torrent_status const& status, Settings const* settings,
+                std::time_t last_activity)
+{
+    if (bool(status.flags & libtorrent::torrent_flags::paused)
+        || (status.state != libtorrent::torrent_status::downloading
+            && status.state != libtorrent::torrent_status::downloading_metadata)
+        || status.download_payload_rate != 0 || status.upload_payload_rate != 0)
+    {
+        return false;
+    }
+    if (settings == nullptr || !settings->queue_stalled_enabled
+        || settings->queue_stalled_minutes == 0)
+    {
+        return true;
+    }
+    if (last_activity <= 0)
+    {
+        return false;
+    }
+    return static_cast<std::int64_t>(std::time(nullptr) - last_activity)
+        >= static_cast<std::int64_t>(settings->queue_stalled_minutes) * 60;
+}
+
 std::string base64_encode(std::string_view binary)
 {
     static constexpr char alphabet[] =
@@ -1049,9 +1093,9 @@ nlohmann::json torrent_get_json(
     // Exact: status counters/rates, all_time_*, is_* flags, handle
     // limits, meta id/name/hash/dir/labels/queue, torrent_info fields.
     // Approximate: status (queue heuristic), seeders/leechers (connected
-    // peers only, not swarm counts), error (errc ? 6 : 0), error_string
-    // (errc.message()), activity_date (last_seen_complete, else
-    // added_date), last_announce_time (0), next_announce_time
+    // peers only, not swarm counts), error (see transmission_error),
+    // error_string (errc.message()), activity_date (last_seen_complete,
+    // else added_date), last_announce_time (0), next_announce_time
     // (now + next_announce), percent_* (wanted/total bytes, see above),
     // left_until_done (total_wanted - total_wanted_done), eta,
     // eta_idle (seeding + upload < 1 B/s + effective idle limit,
@@ -1059,11 +1103,13 @@ nlohmann::json torrent_get_json(
     // from the first non-pad file),
     // availability (piece_availability, -1 overlay), peer_limit
     // (status.connections_limit, -1 -> 0), upload/download limits
-    // (handle B/s -> KiB/s truncated), have_valid, is_stalled,
+    // (handle B/s -> KiB/s truncated), have_valid, is_stalled
+    // (see is_stalled: rates 0, plus the queue_stalled idle gate),
+    // corrupt_ever (hash_failed_alert count, meta, persisted),
     // peers_sending/getting_from_us (payload-rate proxy),
     // seconds_downloading (active - finished), seconds_seeding.
-    // Placeholders: corrupt_ever 0, announce_response "",
-    // recheck_progress (checking progress only), last_announce_time 0,
+    // Placeholders: announce_response "", recheck_progress (checking
+    // progress only), last_announce_time 0,
     // seed_ratio/idle enforcement (stored, not swept yet).
     std::vector<Entry> entries;
     entries.push_back({"id", meta.id, {}});
@@ -1075,7 +1121,7 @@ nlohmann::json torrent_get_json(
     entries.push_back({"percent_done", percent_done, {}});
     entries.push_back({"percent_complete", percent_complete, {}});
     entries.push_back({"status", have_status ? transmission_status(status, meta) : 0, {}});
-    entries.push_back({"error", have_status && status.errc != libtorrent::error_code{} ? 6 : 0, {}});
+    entries.push_back({"error", have_status ? transmission_error(status, meta) : 0, {}});
     entries.push_back({"error_string",
                        have_status && status.errc != libtorrent::error_code{} ? status.errc.message()
                                                                              : std::string{},
@@ -1139,12 +1185,7 @@ nlohmann::json torrent_get_json(
     entries.push_back({"metadata_percent_complete", have_status && status.has_metadata ? 1.0 : 0.0, {}});
     entries.push_back({"is_finished", have_status && status.is_finished, {}});
     entries.push_back({"is_stalled",
-                       have_status
-                           && !(bool(status.flags & libtorrent::torrent_flags::paused))
-                           && (status.state == libtorrent::torrent_status::downloading
-                               || status.state == libtorrent::torrent_status::downloading_metadata)
-                           && status.download_payload_rate == 0 && status.upload_payload_rate == 0,
-                       {}});
+                       have_status && is_stalled(status, settings, last_activity), {}});
     entries.push_back({"is_private", info ? info->priv() : false, {}});
     entries.push_back({"piece_count", info ? static_cast<std::int64_t>(info->num_pieces()) : std::int64_t{0}, {}});
     entries.push_back({"piece_size", info ? static_cast<std::int64_t>(info->piece_length()) : std::int64_t{0}, {}});
@@ -1158,7 +1199,7 @@ nlohmann::json torrent_get_json(
     entries.push_back({"comment", info ? info->comment() : std::string{}, {}});
     entries.push_back({"creator", info ? info->creator() : std::string{}, {}});
     entries.push_back({"date_created", info ? static_cast<std::int64_t>(info->creation_date()) : std::int64_t{0}, {}});
-    entries.push_back({"corrupt_ever", std::int64_t{0}, {}});
+    entries.push_back({"corrupt_ever", meta.corrupt_ever, {}});
     entries.push_back({"bandwidth_priority", static_cast<std::int64_t>(meta.bandwidth_priority), {}});
     entries.push_back({"group", meta.group, {}});
     // Internal modes 0 session / 1 global / 2 per-torrent / 3

@@ -468,48 +468,12 @@ TorrentStore::TorrentStore(Engine& engine, Settings const& settings,
     , start_time_(std::chrono::steady_clock::now())
     , resume_dir_(std::move(resume_dir))
 {
-    // announce_ip discovery: when enabled but unset, fetch the public
-    // IP from ip_endpoints_ipv4 (falling back to ip_endpoints_ipv6),
-    // try each endpoint in turn, and adopt the first response that
-    // looks like an IP literal. Done here, before engine.start() in
-    // main, so apply_settings() (session_ exists from Engine's
-    // constructor) pushes it into settings_map's announce_ip before
-    // any torrent announces. A failed/invalid fetch just leaves
-    // announce_ip empty.
-    if (settings_.announce_ip_enabled && trim_copy(settings_.announce_ip).empty())
-    {
-        std::vector<std::vector<std::string> const*> const endpoint_lists = {
-            &settings_.ip_endpoints_ipv4, &settings_.ip_endpoints_ipv6};
-        bool found = false;
-        for (auto const* endpoints : endpoint_lists)
-        {
-            for (std::string const& url : *endpoints)
-            {
-                if (url.empty())
-                {
-                    continue;
-                }
-                auto const body = fetch_url(url);
-                if (!body.has_value())
-                {
-                    continue;
-                }
-                std::string const candidate = trim_copy(*body);
-                if (!looks_like_ip_literal(candidate))
-                {
-                    continue;
-                }
-                settings_.announce_ip = candidate;
-                engine_.apply_settings(settings_);
-                found = true;
-                break;
-            }
-            if (found)
-            {
-                break;
-            }
-        }
-    }
+    // announce-ip discovery before engine.start() in main, so
+    // apply_settings() (session_ exists from Engine's constructor)
+    // pushes it into settings_map's announce_ip before any torrent
+    // announces. A failed/invalid fetch just leaves announce_ip empty.
+    // set_settings() re-runs this when session-set enables it.
+    discover_announce_ip();
     // Resume files and tracker times land via the Engine alert
     // handler; the sweep thread enforces ratio/idle/stalled limits.
     if (!resume_dir_.empty())
@@ -567,6 +531,71 @@ void TorrentStore::sweep_loop()
     }
 }
 
+void TorrentStore::discover_announce_ip()
+{
+    // Snapshot under the lock, fetch outside it: fetch_url() can block
+    // on DNS/connect/TLS, and holding mutex_ that long would stall
+    // every other store operation. Only when enabled and still empty
+    // -- a manually set announce-ip is never overwritten, and a
+    // session-set repeating an already-discovered value does not
+    // hit the network again.
+    Settings snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        snapshot = settings_;
+    }
+    if (!snapshot.announce_ip_enabled || !trim_copy(snapshot.announce_ip).empty())
+    {
+        return;
+    }
+    std::vector<std::vector<std::string> const*> const endpoint_lists = {
+        &snapshot.ip_endpoints_ipv4, &snapshot.ip_endpoints_ipv6};
+    for (auto const* endpoints : endpoint_lists)
+    {
+        for (std::string const& url : *endpoints)
+        {
+            if (url.empty())
+            {
+                continue;
+            }
+            auto const body = fetch_url(url);
+            if (!body.has_value())
+            {
+                continue;
+            }
+            std::string const candidate = trim_copy(*body);
+            if (!looks_like_ip_literal(candidate))
+            {
+                continue;
+            }
+            Settings updated;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                // A concurrent set_settings() may have disabled the
+                // flag or set a manual announce-ip while the fetch
+                // was in flight; do not clobber either.
+                if (!settings_.announce_ip_enabled
+                    || !trim_copy(settings_.announce_ip).empty())
+                {
+                    return;
+                }
+                settings_.announce_ip = candidate;
+                updated = settings_;
+            }
+            engine_.apply_settings(updated);
+            return;
+        }
+    }
+    // All endpoints failed or returned non-IP text: leave announce_ip
+    // empty (as the constructor did before this was extracted).
+}
+
+Settings TorrentStore::settings() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return settings_;
+}
+
 void TorrentStore::set_settings(Settings const& settings)
 {
     std::vector<int> ids;
@@ -580,6 +609,13 @@ void TorrentStore::set_settings(Settings const& settings)
             ids.push_back(id);
         }
     }
+    // Re-fetch announce-ip when the update turned discovery on or
+    // cleared announce-ip (discover_announce_ip() no-ops otherwise,
+    // e.g. a manual value or an already-discovered one). Outside the
+    // lock, and it re-applies the updated settings itself on a hit;
+    // the caller's engine_.apply_settings() afterwards then uses
+    // the synced copy (rpc_server reads it back via settings()).
+    discover_announce_ip();
     // Re-apply the session-level per-torrent defaults to existing
     // torrents (they were applied only at add before): peer/upload
     // caps (peer-limit only where the torrent has no own override),
@@ -845,10 +881,20 @@ void TorrentStore::enforce_limits(std::chrono::steady_clock::time_point now)
             continue;
         }
         lt::torrent_status status = found->status();
-        if (status.download_rate > 0 || status.upload_rate > 0)
         {
+            // Seed the baseline on the first sweep: without it a
+            // torrent that never transfers has no idle age, so
+            // idle-based checks (is_stalled, eta_idle) stay unknown
+            // instead of counting from the first sweep.
             std::lock_guard<std::mutex> lock(mutex_);
-            last_activity_[meta.id] = now;
+            if (status.download_rate > 0 || status.upload_rate > 0)
+            {
+                last_activity_[meta.id] = now;
+            }
+            else
+            {
+                last_activity_.try_emplace(meta.id, now);
+            }
         }
         bool const paused = bool(status.flags & lt::torrent_flags::paused);
         if (paused)
@@ -3126,6 +3172,20 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
             a->handle.force_recheck();
         }
     }
+    else if (auto const* a = lt::alert_cast<lt::hash_failed_alert>(alert))
+    {
+        // 2.0.16 names this alert hash_failed_alert (one per piece
+        // whose hash check failed); count it for corrupt_ever.
+        int const id = id_for_handle(a->handle);
+        if (id != 0)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (auto const it = metas_.find(id); it != metas_.end())
+            {
+                ++it->second.corrupt_ever;
+            }
+        }
+    }
     else if (auto const* a = lt::alert_cast<lt::file_completed_alert>(alert))
     {
         // A file just completed: drop its ".part" suffix (if it has
@@ -3209,6 +3269,7 @@ void TorrentStore::write_torrents_json(std::vector<TorrentMeta> const& snapshot)
         j["has_upload_limit"] = m.has_upload_limit;
         j["peer_limit"] = m.peer_limit;
         j["has_peer_limit"] = m.has_peer_limit;
+        j["corrupt_ever"] = m.corrupt_ever;
         j["edit_date"] = m.edit_date;
         j["start_date"] = m.start_date;
         j["source"] = m.source;
@@ -3628,6 +3689,7 @@ void TorrentStore::restore_resume()
                     if (auto const it = metas_.find(id); it != metas_.end())
                     {
                         it->second.added_date = j.value("added_date", std::int64_t{0});
+                        it->second.corrupt_ever = j.value("corrupt_ever", std::int64_t{0});
                         it->second.edit_date = j.value("edit_date", std::int64_t{0});
                         it->second.start_date = j.value("start_date", std::int64_t{0});
                         it->second.source = j.value("source", std::string{});

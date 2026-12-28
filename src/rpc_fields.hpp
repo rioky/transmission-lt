@@ -61,7 +61,7 @@
 //   bool queued;                              // past the active slot
 //   bandwidth_priority, honors_session_limits, seed_ratio_*,
 //   seed_idle_*, group, sequential_download, download/upload limits
-//   (+ enabled, + has_*), peer_limit (+ has_peer_limit)
+//   (+ enabled, + has_*), peer_limit (+ has_peer_limit), corrupt_ever
 // Meta state wins over handle/status for limits, peer_limit and the
 // own-state fields; the rest comes from the handle / status.
 
@@ -72,15 +72,19 @@
 // field is requested (or `fields` is empty). An invalid handle or a
 // throwing status() falls back to `meta` and zero values.
 //
-// The trailing parameters feed only `eta_idle` and keep the existing
-// callers working when omitted: `settings` supplies the session idle
-// limit for modes 0 (session, only when idle_seeding_limit_enabled)
-// and 1 (global, enable ignored); with nullptr only the per-torrent
-// mode 2 limit (meta.seed_idle_limit) resolves, so modes 0/1 report
-// -1. `last_activity` is the last observed download/upload activity
-// in epoch seconds (TorrentStore's last_activity_ sweep); 0 means
-// unknown, in which case meta.start_date is the idle baseline and
-// -1 is reported when that is unknown too.
+// The trailing parameters feed `eta_idle` and `is_stalled` and keep
+// the existing callers working when omitted: `settings` supplies the
+// session idle limit for modes 0 (session, only when
+// idle_seeding_limit_enabled) and 1 (global, enable ignored); with
+// nullptr only the per-torrent mode 2 limit (meta.seed_idle_limit)
+// resolves, so modes 0/1 report -1. `settings` also gates
+// `is_stalled` on queue_stalled_minutes when queue_stalled_enabled
+// (no settings / disabled keeps the rates-only rule). `last_activity`
+// is the last observed download/upload activity in epoch seconds
+// (TorrentStore's last_activity_ sweep); 0 means unknown, in which
+// case meta.start_date is the eta_idle baseline and -1 is reported
+// when that is unknown too, and `is_stalled` reports false under the
+// queue_stalled gate.
 //
 // Implemented (primary snake_case names; hyphenated / camelCase
 // spellings are accepted as aliases):

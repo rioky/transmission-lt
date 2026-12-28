@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -52,12 +53,22 @@ struct HttpResponse
 //
 // Port 0 lets the OS pick an ephemeral port (see actual_port());
 // an empty bind_address means "0.0.0.0" (IPv4 only for now).
+// On POSIX, a bind_address starting with '/' is a filesystem path:
+// the server binds an AF_UNIX socket there instead of TCP, chmod()s
+// it to socket_mode (already parsed from an octal string such as
+// "0750" by Settings), removes any stale socket file first, and
+// removes the socket file again on stop(). actual_port() is 0 in
+// unix-socket mode; the port argument is ignored there.
 class HttpServer
 {
 public:
     using Handler = std::function<HttpResponse(HttpRequest const&)>;
 
-    HttpServer(int port, std::string bind_address, Handler handler);
+    // socket_mode is the permission bits for a unix-socket bind
+    // (ignored for TCP / Windows); the default 0750 matches
+    // Settings::rpc_socket_mode.
+    HttpServer(int port, std::string bind_address, Handler handler,
+               std::uint32_t socket_mode = 0750);
     ~HttpServer();
 
     HttpServer(HttpServer const&) = delete;
@@ -87,8 +98,13 @@ private:
     void accept_loop(Socket listen_socket, Handler handler);
     void handle_connection(Socket client, Handler handler, std::string const& remote_address);
 
+    // True when bind_address_ is a POSIX filesystem path (starts
+    // with '/') and this platform has AF_UNIX binds.
+    bool use_unix_socket() const;
+
     int port_;
     std::string bind_address_;
+    std::uint32_t socket_mode_;
     Handler handler_;
 
     Socket listen_socket_ = kInvalidSocket;

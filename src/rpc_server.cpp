@@ -1185,9 +1185,13 @@ void RpcServer::start()
 
 void RpcServer::start_server()
 {
+    // A rpc_bind_address starting with '/' (POSIX) binds an AF_UNIX
+    // socket instead of TCP; rpc_socket_mode (already parsed from
+    // the octal string in Settings) chmods that socket.
     server_ = std::make_unique<HttpServer>(
         settings_.rpc_port, settings_.rpc_bind_address,
-        [this](HttpRequest const& req) { return handle(req); });
+        [this](HttpRequest const& req) { return handle(req); },
+        settings_.rpc_socket_mode);
     server_->start();
 }
 
@@ -1461,8 +1465,13 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
     {
         std::uint16_t const old_port = settings_.rpc_port;
         std::string const old_bind = settings_.rpc_bind_address;
+        std::uint32_t const old_socket_mode = settings_.rpc_socket_mode;
         apply_session_set(settings_, arguments);
         store_.set_settings(settings_);
+        // set_settings() may have discovered announce-ip (fetching
+        // ip-endpoints-* when enabled and empty); pick it up so the
+        // apply below and the save do not overwrite it with "".
+        settings_ = store_.settings();
         engine_.apply_settings(settings_);
         // Recompute the effective alt state from the schedule and
         // re-assert it: apply_settings() rebuilds the pack, so
@@ -1475,9 +1484,11 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             store_.update_blocklist(settings_);
         }
         settings_.save_to_file(config_dir_);
-        // The HTTP server was created from the old port/bind;
-        // restart it so a new one takes effect.
-        if (running() && (old_port != settings_.rpc_port || old_bind != settings_.rpc_bind_address))
+        // The HTTP server was created from the old port/bind/mode;
+        // restart it so a new one takes effect (a mode change only
+        // re-chmods the unix socket, but that needs a fresh bind).
+        if (running() && (old_port != settings_.rpc_port || old_bind != settings_.rpc_bind_address
+                          || old_socket_mode != settings_.rpc_socket_mode))
         {
             server_->stop();
             start_server();

@@ -153,7 +153,7 @@ never match upstream exactly. The `torrent_status` / `torrent_handle`
 | `bandwidth_priority` | int (-1/0/1) | own state | easy (stored only): no libtorrent equivalent, no effect on limits yet |
 | `bytes_completed` | array\<int\> | `handle::file_progress()` | medium: bytes present per file; close to upstream, not identical for unwanted files |
 | `comment` | string | `entry` / `torrent_info::comment()` | easy |
-| `corrupt_ever` | int | — | placeholder: always `0` (no `piece_hash_failed_alert` counting yet) |
+| `corrupt_ever` | int | own state (resume) | count of `hash_failed_alert`s (2.0.16 name), persisted in `torrents.json`; not upstream's corrupt-byte total |
 | `creator` | string | `entry` / `torrent_info::creator()` | easy |
 | `date_created` | int | `entry` / `torrent_info::creation_date()` | easy |
 | `desired_available` | int | derived | approx: `left_until_done` (`total_wanted - total_wanted_done`) |
@@ -163,7 +163,7 @@ never match upstream exactly. The `torrent_status` / `torrent_handle`
 | `download_limited` | bool | own state | easy: store flag (libtorrent limit `-1` = unlimited) |
 | `downloaded_ever` | int | `torrent_status::all_time_download` | easy |
 | `edit_date` | int | own state | easy: stamped on add and by most `torrent-set` setters (`record_edit`) |
-| `error` | int | `torrent_status::errc` | approx: `6` when `errc` is set, else `0` (full 0–6 mapping not done) |
+| `error` | int | `torrent_status::errc` | approx: `5` while checking with `errc` set or counted hash failures, `6` when `errc` is set, else `0` |
 | `error_string` | string | `torrent_status::errc` | approx: `errc.message()`, else `""` |
 | `eta` | int | derived | approx: `left_until_done / download_payload_rate`, `-1` when seeding or rate 0 |
 | `eta_idle` | int | — | `-1` unless seeding, not paused, upload < 1 B/s and an idle limit applies; then seconds left until it fires (sweep's `last_activity_` baseline, `start_date` fallback) |
@@ -178,7 +178,7 @@ never match upstream exactly. The `torrent_status` / `torrent_handle`
 | `id` | int | own state | easy: sequential, not stable across restarts |
 | `is_finished` | bool | `torrent_status::is_finished` | easy |
 | `is_private` | bool | `entry` private flag | easy |
-| `is_stalled` | bool | derived | approx: not paused, downloading/downloading-metadata, and both payload rates are 0 (no `queue_stalled_minutes` timer) |
+| `is_stalled` | bool | derived | approx: not paused, downloading/downloading-metadata, both payload rates 0, and (when `queue_stalled_enabled`) idle for `queue_stalled_minutes` from the sweep's last-activity baseline |
 | `labels` | array\<string\> | own state (resume) | easy: store; no libtorrent equivalent |
 | `left_until_done` | int | derived | easy: `max(0, total_wanted - total_wanted_done)` |
 | `magnet_link` | string | derived from `entry` | easy: build `magnet:?xt=urn:btih:…&dn=…&tr=…` from hash + announce list |

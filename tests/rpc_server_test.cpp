@@ -1803,6 +1803,121 @@ void test_m26()
     std::cout << "m26 OK\n";
 }
 
+void test_m27()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m27-cfg";
+    auto const resume_dir = std::filesystem::temp_directory_path() / "transmission-lt-m27-resume";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m27-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(resume_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    Engine engine(settings);
+    TorrentStore store(engine, settings, resume_dir);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    assert(port > 0);
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+
+    // Paused metainfo: no hash failures yet, and paused torrents are
+    // never stalled, whatever the payload rates say.
+    auto const metainfo = make_two_file_metainfo();
+    auto added = rpc_call(port, session_id, "torrent-add",
+                          {{"metainfo", encode_base64(std::string_view(
+                               reinterpret_cast<char const*>(metainfo.data()), metainfo.size()))},
+                           {"paused", true}});
+    assert(added["torrent-added"].is_object());
+    int const metainfo_id = added["torrent-added"]["id"].get<int>();
+    auto torrent = get_torrent(port, session_id, metainfo_id,
+                               {"corrupt_ever", "is_stalled", "error", "status", "info_hash"});
+    assert(torrent["corrupt_ever"] == 0);
+    assert(torrent["is_stalled"] == false);
+    assert(torrent["error"] == 0);
+    assert(torrent["status"] == 0);
+    std::string const info_hash = torrent["info_hash"].get<std::string>();
+    assert(!info_hash.empty());
+    auto const meta = store.meta(metainfo_id);
+    assert(meta.has_value() && meta->corrupt_ever == 0);
+
+    // format:"table" renders the same three fields in header/row form.
+    auto table_args = rpc_call(port, session_id, "torrent-get",
+                               {{"ids", nlohmann::json::array({metainfo_id})},
+                                {"fields", nlohmann::json::array({"corrupt_ever", "is_stalled", "error"})},
+                                {"format", "table"}});
+    assert(table_args["torrents"].is_array() && table_args["torrents"].size() == 2);
+    assert(table_args["torrents"][0] == nlohmann::json::array({"corrupt_ever", "is_stalled", "error"}));
+    assert(table_args["torrents"][1] == nlohmann::json::array({0, false, 0}));
+
+    // A started magnet has no peers, so both payload rates are 0 and
+    // it is downloading_metadata: with queue_stalled_enabled (the
+    // default) it is not stalled until the idle gate elapses, and
+    // disabling the gate falls back to the rates-only rule.
+    int const magnet_id = add_magnet_paused(port, session_id,
+        "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD", "M27+Magnet");
+    rpc_call(port, session_id, "torrent-start",
+             {{"ids", nlohmann::json::array({magnet_id})}});
+    torrent = get_torrent(port, session_id, magnet_id, {"is_stalled", "corrupt_ever", "error"});
+    assert(torrent["is_stalled"] == false);
+    assert(torrent["corrupt_ever"] == 0);
+    assert(torrent["error"] == 0);
+    rpc_call(port, session_id, "session-set", {{"queue-stalled-enabled", false}});
+    torrent = get_torrent(port, session_id, magnet_id, {"is_stalled"});
+    assert(torrent["is_stalled"] == true);
+    rpc_call(port, session_id, "torrent-remove",
+             {{"ids", nlohmann::json::array({magnet_id})}});
+
+    // corrupt_ever is persisted in the torrents.json sidecar.
+    store.save_resume_all();
+    {
+        std::ifstream in(resume_dir / "torrents.json");
+        assert(in);
+        auto saved = nlohmann::json::parse(in);
+        assert(saved.is_array());
+        bool found = false;
+        for (auto const& entry : saved)
+        {
+            if (entry.value("hash", std::string{}) == info_hash)
+            {
+                assert(entry.value("corrupt_ever", std::int64_t{-1}) == 0);
+                found = true;
+            }
+        }
+        assert(found);
+    }
+
+    server.stop();
+    engine.stop();
+
+    // ... and restored by the next store over the same resume dir.
+    {
+        Engine engine2(settings);
+        TorrentStore store2(engine2, settings, resume_dir);
+        engine2.start();
+        store2.restore_resume();
+        auto const metas = store2.metas();
+        assert(metas.size() == 1);
+        assert(metas[0].corrupt_ever == 0);
+        auto const found = store2.handle(metas[0].id);
+        assert(found.has_value());
+        assert(bool(found->status().flags & libtorrent::torrent_flags::paused));
+        engine2.stop();
+    }
+
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(resume_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m27 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -1833,6 +1948,7 @@ int main()
     test_m17();
     test_m25();
     test_m26();
+    test_m27();
 #if defined(_WIN32)
     WSACleanup();
 #endif
