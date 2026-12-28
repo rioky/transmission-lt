@@ -414,6 +414,11 @@ void test_m3()
     assert(torrent["tracker_stats"][0].contains("announce_state"));
     assert(torrent["tracker_stats"][0].contains("next_announce_time"));
     assert(torrent["tracker_stats"][0].contains("seeder_count"));
+    // Legacy upstream spellings (lastAnnounce*/lastScrape*) must be
+    // present alongside announce_last_* / scrape_last_*.
+    assert(torrent["tracker_stats"][0].contains("lastAnnounceSucceeded"));
+    assert(torrent["tracker_stats"][0].contains("lastAnnounceTime"));
+    assert(torrent["tracker_stats"][0].contains("lastScrapeSucceeded"));
     assert(torrent["tracker_list"].is_string());
     assert(torrent["tracker_list"].get<std::string>().find("udp://tracker.example:1337/announce")
            != std::string::npos);

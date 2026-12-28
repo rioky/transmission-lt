@@ -697,19 +697,46 @@ nlohmann::json torrent_get_json(
                 }
                 put_nested(stats, "has_announced", entry.verified || (live != nullptr && live->start_sent));
                 put_nested(stats, "has_scraped", live != nullptr && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0));
-                put_nested(stats, "announce_last_time", times != nullptr ? times->announce_last : std::int64_t{0});
-                put_nested(stats, "announce_last_start_time", times != nullptr ? times->announce_start : std::int64_t{0});
-                put_nested(stats, "announce_last_succeeded", times != nullptr ? times->announce_succeeded : succeeded);
-                put_nested(stats, "announce_last_result", live != nullptr ? (live->message.empty() ? live->last_error.message() : live->message) : std::string{});
-                put_nested(stats, "announce_last_timed_out", times != nullptr ? times->announce_timed_out : false);
-                put_nested(stats, "announce_last_peer_count", times != nullptr ? times->announce_peer_count : std::int64_t{-1});
-                put_nested(stats, "scrape_last_time", times != nullptr ? times->scrape_last : std::int64_t{0});
-                put_nested(stats, "scrape_last_start_time", times != nullptr ? times->scrape_start : std::int64_t{0});
-                put_nested(stats, "scrape_last_succeeded", times != nullptr ? times->scrape_succeeded
-                    : (live != nullptr && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0)));
+                // Upstream spells these only as lastAnnounce* /
+                // lastScrape* (legacy camelCase); emit both that and
+                // the announce_last_* / scrape_last_* forms.
+                nlohmann::json const announce_last_time = times != nullptr ? times->announce_last : std::int64_t{0};
+                nlohmann::json const announce_last_start_time = times != nullptr ? times->announce_start : std::int64_t{0};
+                nlohmann::json const announce_last_succeeded = times != nullptr ? times->announce_succeeded : succeeded;
+                nlohmann::json const announce_last_result = live != nullptr
+                    ? (live->message.empty() ? live->last_error.message() : live->message) : std::string{};
+                nlohmann::json const announce_last_timed_out = times != nullptr ? times->announce_timed_out : false;
+                nlohmann::json const announce_last_peer_count = times != nullptr ? times->announce_peer_count : std::int64_t{-1};
+                nlohmann::json const scrape_last_time = times != nullptr ? times->scrape_last : std::int64_t{0};
+                nlohmann::json const scrape_last_start_time = times != nullptr ? times->scrape_start : std::int64_t{0};
+                nlohmann::json const scrape_last_succeeded = times != nullptr ? times->scrape_succeeded
+                    : (live != nullptr && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0));
+                nlohmann::json const scrape_last_timed_out = times != nullptr ? times->scrape_timed_out : false;
+                nlohmann::json const scrape_last_peer_count = times != nullptr ? times->scrape_peer_count : std::int64_t{-1};
+                put_nested(stats, "announce_last_time", announce_last_time);
+                stats["lastAnnounceTime"] = announce_last_time;
+                put_nested(stats, "announce_last_start_time", announce_last_start_time);
+                stats["lastAnnounceStartTime"] = announce_last_start_time;
+                put_nested(stats, "announce_last_succeeded", announce_last_succeeded);
+                stats["lastAnnounceSucceeded"] = announce_last_succeeded;
+                put_nested(stats, "announce_last_result", announce_last_result);
+                stats["lastAnnounceResult"] = announce_last_result;
+                put_nested(stats, "announce_last_timed_out", announce_last_timed_out);
+                stats["lastAnnounceTimedOut"] = announce_last_timed_out;
+                put_nested(stats, "announce_last_peer_count", announce_last_peer_count);
+                stats["lastAnnouncePeerCount"] = announce_last_peer_count;
+                put_nested(stats, "scrape_last_time", scrape_last_time);
+                stats["lastScrapeTime"] = scrape_last_time;
+                put_nested(stats, "scrape_last_start_time", scrape_last_start_time);
+                stats["lastScrapeStartTime"] = scrape_last_start_time;
+                put_nested(stats, "scrape_last_succeeded", scrape_last_succeeded);
+                stats["lastScrapeSucceeded"] = scrape_last_succeeded;
                 put_nested(stats, "scrape_last_result", std::string{});
-                put_nested(stats, "scrape_last_timed_out", times != nullptr ? times->scrape_timed_out : false);
-                put_nested(stats, "scrape_last_peer_count", times != nullptr ? times->scrape_peer_count : std::int64_t{-1});
+                stats["lastScrapeResult"] = std::string{};
+                put_nested(stats, "scrape_last_timed_out", scrape_last_timed_out);
+                stats["lastScrapeTimedOut"] = scrape_last_timed_out;
+                put_nested(stats, "scrape_last_peer_count", scrape_last_peer_count);
+                stats["lastScrapePeerCount"] = scrape_last_peer_count;
                 put_nested(stats, "next_announce_time", next_announce);
                 // libtorrent 2.0.16 has no separate scrape timer:
                 // estimate from the last scrape + the default
