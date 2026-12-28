@@ -31,9 +31,10 @@
 //     prefer_utp / enable_incoming_connections.
 //   * peer_port / bind_address_* -> listen_interfaces (and
 //     outgoing_interfaces when a bind address is set), built by
-//     build_listen_interfaces(). A non-empty bind address pins
-//     that family; an empty bind address means wildcard for that
-//     family. When BOTH binds are empty, the interfaces are
+//     build_listen_interfaces(). A specific (non-wildcard) bind
+//     address pins that family; an empty or wildcard bind
+//     address ("0.0.0.0" / "::") means wildcard for that
+//     family. When BOTH binds are empty-or-wildcard, the interfaces are
 //     enumerated and every interface except the first suitable
 //     one per family is marked `l` (listen, no tracker announce),
 //     so only one socket per family announces.
@@ -120,8 +121,9 @@ void apply_alt_speed(libtorrent::settings_pack& pack, const Settings& settings);
 // Convenience wrapper: a fresh pack built from `settings`.
 libtorrent::settings_pack make_settings_pack(const Settings& settings);
 
-// Pure decision behind build_listen_interfaces()'s both-binds-empty
-// path: filters `interfaces` to state up/unknown, preferred,
+// Pure decision behind build_listen_interfaces()'s
+// both-binds-empty-or-wildcard path: filters `interfaces` to
+// state up/unknown, preferred,
 // up-flagged, non-unspecified addresses (de-duplicated by address,
 // input order preserved) and marks exactly the first suitable
 // interface per address family as announcing. Suitable means
@@ -134,11 +136,20 @@ std::vector<std::pair<std::string, bool>> choose_announcing_interfaces(
     std::vector<libtorrent::ip_interface> const& interfaces,
     std::vector<libtorrent::ip_route> const& routes);
 
+// True when `address` means "all interfaces" for its family:
+// empty (after trimming whitespace) or the wildcard spelling for
+// that family -- "0.0.0.0" for IPv4, "::" for IPv6. The other
+// family's wildcard spelling is a specific address, not a
+// wildcard. Used by build_listen_interfaces() to decide whether
+// a bind address pins its family.
+bool is_wildcard_bind(const std::string& address, bool is_v6);
+
 // Builds the libtorrent listen_interfaces value for `settings`:
-// with a bind address set for a family, that address is used for
-// its family and an empty bind address stays wildcard for the
-// other family (explicit user choice wins). When BOTH bind
-// addresses are empty, interfaces are enumerated via
+// with a specific (non-wildcard) bind address set for a family,
+// that address is used for its family and an empty-or-wildcard
+// bind address stays wildcard for the other family (explicit user
+// choice wins). When BOTH bind addresses are empty-or-wildcard,
+// interfaces are enumerated via
 // lt::enum_net_interfaces() / lt::enum_routes() and every kept
 // interface is listed explicitly -- the first suitable one per
 // family as `addr:<port>`, all others as `addr:<port>l` (listen

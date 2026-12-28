@@ -482,6 +482,22 @@ std::vector<std::pair<std::string, bool>> choose_announcing_interfaces(
     return result;
 }
 
+bool is_wildcard_bind(const std::string& address, bool is_v6)
+{
+    auto const begin = static_cast<std::size_t>(
+        std::distance(address.begin(), std::find_if(address.begin(), address.end(),
+                                                    [](unsigned char c) { return !std::isspace(c); })));
+    auto const end = static_cast<std::size_t>(
+        std::distance(address.begin(), std::find_if(address.rbegin(), address.rend(),
+                                                    [](unsigned char c) { return !std::isspace(c); }).base()));
+    if (begin >= end)
+    {
+        return true;
+    }
+    std::string_view const trimmed(address.data() + begin, end - begin);
+    return is_v6 ? trimmed == "::" : trimmed == "0.0.0.0";
+}
+
 std::string build_listen_interfaces(const Settings& settings)
 {
     // 0 (OS-chosen) while peer_port_random_on_start is still set.
@@ -489,16 +505,19 @@ std::string build_listen_interfaces(const Settings& settings)
     // the flag for the pack build, keeping the picked port in
     // peer_port, so a picked port reaches here via peer_port.
     int const port = settings.peer_port_random_on_start ? 0 : static_cast<int>(settings.peer_port);
-    // Any configured bind address wins for its family; an empty
-    // bind address means "all interfaces" (wildcard) for that
+    // Any specific (non-wildcard) bind address wins for its family;
+    // an empty or wildcard bind address ("0.0.0.0" / "::", upstream's
+    // spelling of all interfaces) means "all interfaces" for that
     // family.
-    if (!settings.bind_address_ipv4.empty() || !settings.bind_address_ipv6.empty())
+    bool const ipv4_wildcard = is_wildcard_bind(settings.bind_address_ipv4, false);
+    bool const ipv6_wildcard = is_wildcard_bind(settings.bind_address_ipv6, true);
+    if (!ipv4_wildcard || !ipv6_wildcard)
     {
-        auto const ipv4 = settings.bind_address_ipv4.empty() ? std::string("0.0.0.0") : settings.bind_address_ipv4;
-        auto const ipv6 = settings.bind_address_ipv6.empty() ? std::string("::") : settings.bind_address_ipv6;
+        auto const ipv4 = ipv4_wildcard ? std::string("0.0.0.0") : settings.bind_address_ipv4;
+        auto const ipv6 = ipv6_wildcard ? std::string("::") : settings.bind_address_ipv6;
         return format_endpoint(ipv4, port) + "," + format_endpoint(ipv6, port);
     }
-    // Both binds empty: listen on every kept interface, but let
+    // Both binds empty-or-wildcard: listen on every kept interface, but let
     // only the first suitable one per family announce (the `l`
     // suffix) so trackers do not get one announce per socket.
     // Fall back to the wildcards when enumeration fails or finds

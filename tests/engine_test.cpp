@@ -59,6 +59,27 @@ void test_listen_interfaces()
     std::cout << "listen_interfaces OK\n";
 }
 
+void test_is_wildcard_bind()
+{
+    // Empty means wildcard for either family.
+    assert(is_wildcard_bind("", false));
+    assert(is_wildcard_bind("", true));
+    assert(is_wildcard_bind("   ", false));
+    assert(is_wildcard_bind("   ", true));
+    // Wildcard spellings, whitespace-trimmed, for their own family.
+    assert(is_wildcard_bind("0.0.0.0", false));
+    assert(is_wildcard_bind(" 0.0.0.0 ", false));
+    assert(is_wildcard_bind("::", true));
+    assert(is_wildcard_bind(" :: ", true));
+    // Specific addresses are not wildcards.
+    assert(!is_wildcard_bind("192.168.1.3", false));
+    assert(!is_wildcard_bind("2001:db8::1", true));
+    // The other family's wildcard spelling is a specific address.
+    assert(!is_wildcard_bind("0.0.0.0", true));
+    assert(!is_wildcard_bind("::", false));
+    std::cout << "is_wildcard_bind OK\n";
+}
+
 libtorrent::ip_interface make_test_interface(
     char const* address_text, char const* name,
     libtorrent::if_state state = libtorrent::if_state::up,
@@ -297,6 +318,7 @@ void test_message_level_alert_mask()
 int main()
 {
     test_listen_interfaces();
+    test_is_wildcard_bind();
     test_choose_announcing_interfaces_route_order();
     test_choose_announcing_interfaces_no_announcer();
     test_choose_announcing_interfaces_per_family();
