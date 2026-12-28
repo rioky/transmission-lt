@@ -164,6 +164,40 @@ void test_choose_announcing_interfaces_per_family()
     std::cout << "choose_announcing_interfaces per-family OK\n";
 }
 
+void test_choose_announcing_interfaces_ula_ipv6_listen_only()
+{
+    // ULA IPv6 address on a device with a global host route but no
+    // ::/0 default route: has_internet_route() alone would pick it,
+    // but announcing from a ULA socket is unreliable, so it listens
+    // only (`l`) and nothing announces.
+    std::vector<libtorrent::ip_interface> ifs{
+        make_test_interface("fd8b::1", "tun0"),
+    };
+    std::vector<libtorrent::ip_route> routes{
+        make_test_route("2001:db8::1", "tun0"),
+    };
+    auto const chosen = choose_announcing_interfaces(ifs, routes);
+    assert(chosen.size() == 1);
+    assert(chosen[0].first == "fd8b::1" && !chosen[0].second);
+    std::cout << "choose_announcing_interfaces ULA IPv6 listen-only OK\n";
+}
+
+void test_choose_announcing_interfaces_global_ipv6_announces()
+{
+    // Global IPv6 address with a ::/0 default route on its device:
+    // it announces.
+    std::vector<libtorrent::ip_interface> ifs{
+        make_test_interface("2001:db8::1", "eth6"),
+    };
+    std::vector<libtorrent::ip_route> routes{
+        make_test_route("::", "eth6"),
+    };
+    auto const chosen = choose_announcing_interfaces(ifs, routes);
+    assert(chosen.size() == 1);
+    assert(chosen[0].first == "2001:db8::1" && chosen[0].second);
+    std::cout << "choose_announcing_interfaces global IPv6 announces OK\n";
+}
+
 void test_preallocation()
 {
     Settings s;
@@ -266,6 +300,8 @@ int main()
     test_choose_announcing_interfaces_route_order();
     test_choose_announcing_interfaces_no_announcer();
     test_choose_announcing_interfaces_per_family();
+    test_choose_announcing_interfaces_ula_ipv6_listen_only();
+    test_choose_announcing_interfaces_global_ipv6_announces();
     test_preallocation();
     test_engine_lifecycle();
     test_random_port_in_range();

@@ -455,8 +455,15 @@ std::vector<std::pair<std::string, bool>> choose_announcing_interfaces(
         }
         seen.push_back(addr);
 
+        // IPv6 additionally needs a global (2000::/3) address, not
+        // just an internet route: has_internet_route() can be satisfied
+        // by a host route to a global destination via a ULA socket,
+        // which then fails to reach e.g. IPv4 trackers. IPv4 stays
+        // route-only: private addresses like 192.168.x.x are not
+        // "global" but announce fine via a default route.
         bool const suitable = !addr.is_loopback()
             && !libtorrent::aux::is_link_local(addr)
+            && (addr.is_v4() || libtorrent::aux::is_global(addr))
             && libtorrent::has_internet_route(iface.name, libtorrent::family(addr), routes);
         bool const announce = suitable && (addr.is_v4() ? !chosen_v4 : !chosen_v6);
         if (announce)
