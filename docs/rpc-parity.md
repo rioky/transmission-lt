@@ -266,9 +266,10 @@ Live state from `handle::trackers()` (`announce_entry`); `last_*`
 times/counts from the alert-log `TrackerTimes`, including
 `announce_last_result` (`TrackerTimes::announce_result`: `"Success"`
 on `tracker_reply_alert`, else the `tracker_error_alert` text;
-`errors::announce_skipped` per-socket skips keep the previous
-result, with a live-entry fallback mapping the skipping message to
-`""`). `scrape_last_result` is always `""`; `next_scrape_time` is
+`errors::announce_skipped` per-socket skips and `tracker_error_alert`s
+from local-only sockets (loopback, link-local, 172.16.0.0/12) keep
+the previous result, with a live-entry fallback mapping the skipping
+message to `""`). `scrape_last_result` is always `""`; `next_scrape_time` is
 last scrape + 1800 s (falling back to `next_announce_time`). `announce_state` follows upstream
 `tr_tracker_state`: 0 inactive (no live entry), 3 active
 (`updating`), 1 waiting (`next_announce` in the future), 2 queued

@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <libtorrent/address.hpp>
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/bdecode.hpp>
 #include <libtorrent/sha1_hash.hpp>
@@ -65,6 +66,16 @@ struct TorrentMeta
     std::filesystem::path torrent_file; // saved .torrent in resume_dir
     int sequential_download_from_piece = -1; // -1 = unset
 };
+
+// True when `addr` is a listen-socket address that cannot have a
+// direct internet route: loopback, link-local, or IPv4 in
+// 172.16.0.0/12 (bridge / docker range). Only sockets with an
+// internet route produce a real tracker outcome; the others are
+// per-interface noise (e.g. a "Network unreachable" connect error
+// from a docker0 socket while a public socket got a reply). The
+// unspecified address (0.0.0.0 / ::) is not local-only: it is kept
+// real, as it should not occur as a concrete local_endpoint.
+bool is_local_only_address(libtorrent::address const& addr);
 
 // TorrentStore is a registry of torrents on top of Engine: it assigns
 // stable ids, remembers per-torrent metadata (name, download dir,

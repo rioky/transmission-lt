@@ -18,6 +18,7 @@
 #include <libtorrent/address.hpp>
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/announce_entry.hpp>
+#include <libtorrent/aux_/ip_helpers.hpp>
 #include <libtorrent/config.hpp>
 #include <libtorrent/download_priority.hpp>
 #include <libtorrent/error_code.hpp>
@@ -437,6 +438,30 @@ bool ends_with_part(std::string const& path)
 }
 
 } // namespace
+
+bool is_local_only_address(libtorrent::address const& addr)
+{
+    if (addr.is_unspecified())
+    {
+        return false;
+    }
+    if (addr.is_loopback())
+    {
+        return true;
+    }
+    // Covers IPv4 169.254/16 and IPv6 fe80::/10 (plus link-local
+    // multicast), as in session_impl's interface selection.
+    if (lt::aux::is_link_local(addr))
+    {
+        return true;
+    }
+    if (addr.is_v4())
+    {
+        // 172.16.0.0/12: private range used by bridges / docker0.
+        return (addr.to_v4().to_uint() & 0xfff00000u) == 0xac100000u;
+    }
+    return false;
+}
 
 // Parses settings.default_trackers (tiered text, blank line between
 // tiers) into plain URLs, dropping blanks and non-URLs. Defined here,
@@ -3093,7 +3118,16 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         // a loopback / LAN socket with no route to the tracker), not
         // a tracker outcome: a public socket may have succeeded, so
         // keep the previous announce_last / succeeded / result.
-        if (a->error != lt::errors::announce_skipped)
+        // Likewise, an error from a local-only socket (loopback,
+        // link-local, 172.16.0.0/12 bridge/docker) -- e.g. "Network
+        // unreachable" when the connect fails on that interface -- is
+        // per-interface noise, not the tracker outcome: only sockets
+        // with an internet route produce a real outcome, and a
+        // tracker_reply_alert (recorded unconditionally above, since
+        // a reply only comes from a socket that connected) may
+        // already have set "Success" from another socket.
+        if (a->error != lt::errors::announce_skipped
+            && !is_local_only_address(a->local_endpoint.address()))
         {
             char const* reason = a->failure_reason();
             std::string result = (reason != nullptr && reason[0] != '\0')

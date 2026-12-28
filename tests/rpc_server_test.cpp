@@ -295,6 +295,35 @@ int add_magnet_paused(int port, std::string const& session_id, std::string const
     return found["id"].get<int>();
 }
 
+void test_is_local_only_address()
+{
+    auto check = [](char const* ip, bool expected) {
+        libtorrent::error_code ec;
+        auto const addr = libtorrent::make_address(ip, ec);
+        assert(!ec);
+        assert(is_local_only_address(addr) == expected);
+    };
+    // Loopback, link-local (v4 + v6) and 172.16.0.0/12 are local-only.
+    check("127.0.0.1", true);
+    check("::1", true);
+    check("169.254.1.2", true);
+    check("fe80::1", true);
+    check("172.17.0.1", true);
+    check("172.16.0.1", true);
+    check("172.31.255.254", true);
+    // Just outside 172.16.0.0/12, unspecified, and ordinary
+    // LAN / public addresses are real outcomes.
+    check("172.15.255.255", false);
+    check("172.32.0.1", false);
+    check("0.0.0.0", false);
+    check("::", false);
+    check("192.168.1.10", false);
+    check("10.0.0.1", false);
+    check("8.8.8.8", false);
+    check("2001:4860:4860::8888", false);
+    std::cout << "is_local_only_address OK\n";
+}
+
 void test_rpc_round_trip()
 {
     auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-rpc-cfg";
@@ -2081,6 +2110,7 @@ int main()
         return 1;
     }
 #endif
+    test_is_local_only_address();
     test_rpc_round_trip();
     test_m3();
     test_m4();
