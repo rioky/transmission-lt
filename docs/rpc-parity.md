@@ -263,9 +263,13 @@ upstream, plus the extra `scrape_last_peer_count` here),
 `next_announce_time`, `next_scrape_time`, `download_count`,
 `downloader_count`, `seeder_count`, `leecher_count`, `is_backup`.
 Live state from `handle::trackers()` (`announce_entry`); `last_*`
-times/counts from the alert-log `TrackerTimes`. `scrape_last_result`
-is always `""`; `next_scrape_time` is last scrape + 1800 s (falling
-back to `next_announce_time`). `announce_state` follows upstream
+times/counts from the alert-log `TrackerTimes`, including
+`announce_last_result` (`TrackerTimes::announce_result`: `"Success"`
+on `tracker_reply_alert`, else the `tracker_error_alert` text;
+`errors::announce_skipped` per-socket skips keep the previous
+result, with a live-entry fallback mapping the skipping message to
+`""`). `scrape_last_result` is always `""`; `next_scrape_time` is
+last scrape + 1800 s (falling back to `next_announce_time`). `announce_state` follows upstream
 `tr_tracker_state`: 0 inactive (no live entry), 3 active
 (`updating`), 1 waiting (`next_announce` in the future), 2 queued
 (due now, `fails > 0`), otherwise 1. Counts stay `-1` when unknown.

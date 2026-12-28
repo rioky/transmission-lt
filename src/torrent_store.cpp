@@ -3083,15 +3083,30 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         record(a, [peers = a->num_peers](TrackerTimes& t) {
             t.announce_last = now_epoch_seconds();
             t.announce_succeeded = true;
+            t.announce_result = "Success";
             t.announce_peer_count = peers;
         });
     }
     else if (auto const* a = lt::alert_cast<lt::tracker_error_alert>(alert))
     {
-        record(a, [](TrackerTimes& t) {
-            t.announce_last = now_epoch_seconds();
-            t.announce_succeeded = false;
-        });
+        // announce_skipped is per listen socket (can_route false for
+        // a loopback / LAN socket with no route to the tracker), not
+        // a tracker outcome: a public socket may have succeeded, so
+        // keep the previous announce_last / succeeded / result.
+        if (a->error != lt::errors::announce_skipped)
+        {
+            char const* reason = a->failure_reason();
+            std::string result = (reason != nullptr && reason[0] != '\0')
+                ? std::string(reason) : a->error.message();
+            record(a, [result](TrackerTimes& t) {
+                t.announce_last = now_epoch_seconds();
+                t.announce_succeeded = false;
+                if (!result.empty())
+                {
+                    t.announce_result = result;
+                }
+            });
+        }
     }
     else if (auto const* a = lt::alert_cast<lt::scrape_reply_alert>(alert))
     {

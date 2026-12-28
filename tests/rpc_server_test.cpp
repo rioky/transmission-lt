@@ -1586,12 +1586,15 @@ void test_m25()
     std::cout << "m25 OK\n";
 }
 
-// Minimal UDP tracker answering only scrape requests (BEP 15):
-// complete=3, incomplete=2, downloaded=1 per hash. Counts requests
-// so tests can see when scrape_paused_torrents() actually fires.
+// Minimal UDP tracker (BEP 15) answering scrape requests
+// (complete=3, incomplete=2, downloaded=1 per hash) and announces
+// (interval 1800, no peers). Counts requests so tests can see when
+// scrape_paused_torrents() actually fires, and announce_requests so
+// they can see a started torrent announce successfully.
 struct UdpScrapeServer
 {
     std::atomic<int> requests{0};
+    std::atomic<int> announce_requests{0};
     std::atomic<bool> running{false};
     std::thread thread;
     int port = 0;
@@ -1652,7 +1655,29 @@ struct UdpScrapeServer
                          | (static_cast<std::uint32_t>(static_cast<unsigned char>(buf[offset + 2])) << 8)
                          | static_cast<std::uint32_t>(static_cast<unsigned char>(buf[offset + 3]));
                 };
-                if (n < 16 || read32(8) != 1) // action 1 = scrape
+                if (n < 16)
+                {
+                    continue;
+                }
+                if (read32(8) == 0) // action 0 = announce: no peers
+                {
+                    announce_requests.fetch_add(1);
+                    std::string reply(buf, 8); // echo the request id
+                    auto put32 = [&reply](std::uint32_t value) {
+                        reply.push_back(static_cast<char>((value >> 24) & 0xff));
+                        reply.push_back(static_cast<char>((value >> 16) & 0xff));
+                        reply.push_back(static_cast<char>((value >> 8) & 0xff));
+                        reply.push_back(static_cast<char>(value & 0xff));
+                    };
+                    put32(0); // action
+                    put32(1800); // interval
+                    put32(0); // leechers (incomplete)
+                    put32(0); // seeders (complete)
+                    sendto(sock, reply.data(), static_cast<int>(reply.size()), 0,
+                           reinterpret_cast<sockaddr*>(&from), from_len);
+                    continue;
+                }
+                if (read32(8) != 1) // action 1 = scrape
                 {
                     continue;
                 }
@@ -1795,6 +1820,38 @@ void test_m26()
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
     }
     assert(scrape_server.requests.load() > after_first);
+
+    // announce_last_result comes from the alert log, not the live
+    // announce_entry: starting the magnet makes the local UDP
+    // tracker answer (tracker_reply_alert), so the result must be
+    // "Success" -- never the per-socket "skipping tracker announce
+    // (unreachable)" a skipped local socket leaves in the live entry
+    // after a successful announce on another socket.
+    rpc_call(port, session_id, "torrent-start",
+             {{"ids", nlohmann::json::array({magnet_id})}});
+    bool announced = false;
+    for (int i = 0; i < 100 && !announced; ++i)
+    {
+        auto const times = store.tracker_times();
+        auto const it = times.find({magnet_id, tracker_url});
+        announced = it != times.end() && it->second.announce_succeeded
+            && it->second.announce_result == "Success";
+        if (!announced)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+    }
+    assert(announced);
+    assert(scrape_server.announce_requests.load() >= 1);
+    auto const tracker = get_torrent(port, session_id, magnet_id, {"tracker_stats"});
+    assert(!tracker["tracker_stats"].empty());
+    auto const stats = tracker["tracker_stats"][0];
+    assert(stats.value("announce", std::string{}) == tracker_url);
+    assert(stats["announce_last_succeeded"] == true);
+    assert(stats["announce_last_result"] == "Success");
+    assert(stats["lastAnnounceResult"] == "Success");
+    assert(stats["announce_last_result"].get<std::string>()
+           != "skipping tracker announce (unreachable)");
 
     scrape_server.stop();
     server.stop();

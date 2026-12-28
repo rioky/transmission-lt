@@ -877,8 +877,26 @@ nlohmann::json torrent_get_json(
                 nlohmann::json const announce_last_time = times != nullptr ? times->announce_last : std::int64_t{0};
                 nlohmann::json const announce_last_start_time = times != nullptr ? times->announce_start : std::int64_t{0};
                 nlohmann::json const announce_last_succeeded = times != nullptr ? times->announce_succeeded : succeeded;
-                nlohmann::json const announce_last_result = live != nullptr
-                    ? (live->message.empty() ? live->last_error.message() : live->message) : std::string{};
+                // Prefer the alert-log result: the live entry is
+                // whichever listen socket announced last, often a
+                // skipped local socket after a successful one.
+                std::string announce_last_result_str;
+                if (times != nullptr && !times->announce_result.empty())
+                {
+                    announce_last_result_str = times->announce_result;
+                }
+                else if (live != nullptr)
+                {
+                    announce_last_result_str = live->message.empty()
+                        ? live->last_error.message() : live->message;
+                    if (announce_last_result_str == "skipping tracker announce (unreachable)")
+                    {
+                        // Per-socket skip, not a tracker outcome: let
+                        // the GUI fall back to announce_last_succeeded.
+                        announce_last_result_str.clear();
+                    }
+                }
+                nlohmann::json const announce_last_result = announce_last_result_str;
                 nlohmann::json const announce_last_timed_out = times != nullptr ? times->announce_timed_out : false;
                 nlohmann::json const announce_last_peer_count = times != nullptr ? times->announce_peer_count : std::int64_t{-1};
                 nlohmann::json const scrape_last_time = times != nullptr ? times->scrape_last : std::int64_t{0};

@@ -121,6 +121,11 @@ struct TrackerTimes
     std::int64_t scrape_last = 0;
     std::int64_t scrape_start = 0;
     bool announce_succeeded = false;
+    // Last announce outcome from the alerts ("Success" on
+    // tracker_reply_alert, else the tracker_error_alert text);
+    // "" = no outcome yet. announce_infohash's live message is
+    // per-socket and may be a skipped-socket error after a success.
+    std::string announce_result;
     bool scrape_succeeded = false;
     bool announce_timed_out = false;
     bool scrape_timed_out = false;
