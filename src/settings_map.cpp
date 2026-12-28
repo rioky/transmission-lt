@@ -31,6 +31,46 @@ int clamp_int(std::int64_t value)
         value, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
 }
 
+// message-level -> alert_mask bitmask. Transmission levels map onto
+// alert_category flags: critical = errors only; error adds
+// performance warnings; warn adds the operational categories; info
+// is everything except the *_log debug categories; trace is all.
+// Unknown spellings fall back to "info".
+std::uint32_t alert_mask_for_message_level(std::string const& level)
+{
+    using namespace libtorrent::alert_category;
+    if (level == "off")
+    {
+        return 0;
+    }
+    if (level == "critical")
+    {
+        return static_cast<std::uint32_t>(error);
+    }
+    if (level == "error")
+    {
+        return static_cast<std::uint32_t>(error | performance_warning);
+    }
+    if (level == "warn")
+    {
+        return static_cast<std::uint32_t>(error | performance_warning | status | tracker
+                                          | peer | connect | storage | port_mapping
+                                          | ip_block | dht | stats);
+    }
+    if (level == "trace")
+    {
+        return static_cast<std::uint32_t>(alert_category_t::all());
+    }
+    auto mask = alert_category_t::all();
+    mask &= ~session_log;
+    mask &= ~torrent_log;
+    mask &= ~peer_log;
+    mask &= ~dht_log;
+    mask &= ~port_mapping_log;
+    mask &= ~picker_log;
+    return static_cast<std::uint32_t>(mask);
+}
+
 // Case-insensitive membership test for preferred_transports
 // (values are spelled "utp" / "tcp").
 bool contains_transport(std::vector<std::string> const& transports, char const* wanted)
@@ -427,6 +467,10 @@ void apply_settings_to_pack(libtorrent::settings_pack& pack, const Settings& set
             clamp_int(static_cast<std::int64_t>(settings.cache_size_mib) * 64));
     }
 #endif
+
+    // --- log verbosity ---------------------------------------------------
+    pack.set_int(libtorrent::settings_pack::alert_mask,
+                 clamp_int(static_cast<std::int64_t>(alert_mask_for_message_level(settings.message_level))));
 
     // --- sequential download ---------------------------------------------------
     // Approximation only: auto_sequential downloads sequentially

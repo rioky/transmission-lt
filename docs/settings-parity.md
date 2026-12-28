@@ -13,7 +13,7 @@ Status legend:
 - **stored** — loaded, kept, reported by `session-get` / settable via
   `session-set`, but no runtime effect yet.
 
-84 known keys: ~67 full, ~4 approx, ~13 stored.
+84 known keys: ~71 full, ~3 approx, ~10 stored.
 
 ## Session settings
 
@@ -39,23 +39,23 @@ Status legend:
 | `ip-endpoints-ipv4` | `https://ip4.transmissionbt.com/` | stored | no libtorrent equivalent (`announce-ip` only) |
 | `ip-endpoints-ipv6` | `https://ip6.transmissionbt.com/` | stored | no libtorrent equivalent |
 | `lpd-enabled` | `true` | full | `settings_map` → `enable_lsd` |
-| `message-level` | `info` | stored | `alert_mask` is a category bitmask, not verbosity |
+| `message-level` | `info` | full | mapped onto `alert_mask` (off / critical / error / warn / info / trace) |
 | `peer-congestion-algorithm` | `""` | stored | no libtorrent knob |
 | `peer-limit-global` | 200 | full | `connections_limit` |
 | `peer-limit-per-torrent` | 50 | full | default `set_max_connections()` on add |
 | `peer-port` | 51413 | full | `listen_interfaces`; `session-set` re-applies live |
-| `peer-port-random-high` | 65535 | stored | range not enforced (port 0 = OS-chosen) |
-| `peer-port-random-low` | 49152 | stored | range not enforced |
+| `peer-port-random-high` | 65535 | full | port picked uniformly in `[low, high]` at start and on `session-set` |
+| `peer-port-random-low` | 49152 | full | port picked uniformly in `[low, high]` at start and on `session-set` |
 | `peer-port-random-on-start` | `false` | full | listens on port 0 |
 | `peer-socket-diffserv` | `0x04` | full | `settings_map` → `peer_dscp` |
-| `pex-enabled` | `true` | approx | `ut_pex` extension is on by default; flag not toggled |
+| `pex-enabled` | `true` | full | explicit plugin set at session construction (`ut_pex` only when enabled) |
 | `port-forwarding-enabled` | `true` | full | UPnP + NAT-PMP |
 | `preallocation` | `sparse` | full | per-torrent `storage_mode_t` |
 | `preferred-transports` | `["utp", "tcp"]` | approx | µTP on/off only; order beyond first ignored |
 | `proxy-url` | absent | full | `proxy_hostname` / `proxy_port` / `proxy_type` |
 | `queue-stalled-enabled` | `true` | full | sweep demotes stalled queued torrents |
 | `queue-stalled-minutes` | 30 | full | sweep threshold |
-| `rename-partial-files` | `true` | stored | libtorrent appends its own incomplete suffix |
+| `rename-partial-files` | `true` | stored | no `incomplete_files_ext` in 2.0.16; rename on pause instead |
 | `reqq` | 2000 | full | `max_out_request_queue` |
 | `scrape-paused-torrents-enabled` | `true` | stored | no separate scrape timer |
 | `seed-queue-enabled` | `false` | full | own seed queue policy |
@@ -124,14 +124,10 @@ Status legend:
 
 ## Gaps to close (in rough priority order)
 
-1. `peer-port-random-low`/`-high` — pick a port in range at start
-   instead of port 0.
-2. `rename-partial-files` — map onto libtorrent
-   `incomplete_files_ext`.
-3. `torrent-added-verify-mode` / `torrent-complete-verify-enabled` —
+1. `rename-partial-files` — libtorrent 2.0.16 has no
+   `incomplete_files_ext`; rename files on pause instead.
+2. `torrent-added-verify-mode` / `torrent-complete-verify-enabled` —
    fast/full resume and post-completion recheck.
-4. `message-level` — map onto `alert_mask` categories.
-5. `pex-enabled` — toggle the `ut_pex` extension explicitly.
-6. `umask`, `sleep-per-seconds-during-verify`,
+3. `umask`, `sleep-per-seconds-during-verify`,
    `scrape-paused-torrents-enabled`, `ip-endpoints-*`,
    `peer-congestion-algorithm` — small or cosmetic; keep stored.

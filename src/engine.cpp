@@ -1,23 +1,67 @@
 #include "engine.hpp"
 
 #include <chrono>
+#include <random>
 #include <utility>
 #include <vector>
 
 #include "settings_map.hpp"
 
+#include <libtorrent/aux_/session_impl.hpp>
+#include <libtorrent/extensions/smart_ban.hpp>
+#include <libtorrent/extensions/ut_metadata.hpp>
+#include <libtorrent/extensions/ut_pex.hpp>
 #include <libtorrent/session.hpp>
+#include <libtorrent/session_params.hpp>
 
 namespace lt = ::libtorrent;
+
+namespace
+{
+
+// Picks a peer port uniformly from [low, high] for
+// peer_port_random_on_start; 0 (OS-chosen) when the range is invalid.
+std::uint16_t pick_random_port(Settings const& settings)
+{
+    if (!settings.peer_port_random_on_start || settings.peer_port_random_low == 0
+        || settings.peer_port_random_low > settings.peer_port_random_high)
+    {
+        return 0;
+    }
+    std::random_device device;
+    std::uniform_int_distribution<std::uint16_t> pick(settings.peer_port_random_low,
+                                                     settings.peer_port_random_high);
+    return pick(device);
+}
+
+} // namespace
 
 Engine::Engine(Settings const& settings)
     : settings_(settings)
 {
+    // peer_port_random_on_start: pick once from the configured range
+    // and keep it in the Engine's copy; build_listen_interfaces then
+    // uses a fixed port instead of 0.
+    if (auto const picked = pick_random_port(settings_); picked != 0)
+    {
+        settings_.peer_port = picked;
+    }
     // The settings_pack carries listen_interfaces (peer_port + bind
     // addresses, via settings_map), so the session opens its listen
     // sockets itself; no separate listen_on() calls are needed.
-    // Default extensions (DHT, LSD, UPnP, NAT-PMP, ...) are kept.
-    session_ = std::make_unique<lt::session>(make_settings_pack(settings_));
+    // Default extensions are installed explicitly (ut_metadata,
+    // smart_ban, and ut_pex only when pex_enabled) so the flag is
+    // real; session_params(pack) alone would always add all three.
+    auto const pack = make_settings_pack(settings_);
+    using wrapper = lt::aux::session_impl::session_plugin_wrapper;
+    std::vector<std::shared_ptr<lt::plugin>> extensions;
+    extensions.emplace_back(std::make_shared<wrapper>(lt::create_ut_metadata_plugin));
+    extensions.emplace_back(std::make_shared<wrapper>(lt::create_smart_ban_plugin));
+    if (settings_.pex_enabled)
+    {
+        extensions.emplace_back(std::make_shared<wrapper>(lt::create_ut_pex_plugin));
+    }
+    session_ = std::make_unique<lt::session>(lt::session_params(pack, std::move(extensions)));
 }
 
 Engine::~Engine()
@@ -65,6 +109,10 @@ void Engine::stop()
 void Engine::apply_settings(Settings const& settings)
 {
     settings_ = settings;
+    if (auto const picked = pick_random_port(settings_); picked != 0)
+    {
+        settings_.peer_port = picked;
+    }
     // apply_settings() is thread-safe and re-applies
     // listen_interfaces (peer_port / bind addresses), so a port
     // change while running re-opens the listen sockets without

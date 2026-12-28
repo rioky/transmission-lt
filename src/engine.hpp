@@ -52,7 +52,14 @@ public:
     // Re-applies settings to the live session via
     // session::apply_settings(); a peer_port / bind-address change
     // re-applies listen_interfaces, so listen sockets re-open.
+    // peer_port_random_on_start re-picks a port in the configured
+    // range on each apply.
     void apply_settings(Settings const& settings);
+
+    // The peer port the session actually listens on (the port picked
+    // from the random range when peer_port_random_on_start, else
+    // settings.peer_port).
+    std::uint16_t peer_port() const { return settings_.peer_port; }
 
     libtorrent::session& session();
     libtorrent::session const& session() const;

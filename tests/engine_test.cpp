@@ -86,6 +86,37 @@ void test_engine_lifecycle()
     std::cout << "engine lifecycle OK\n";
 }
 
+void test_random_port_in_range()
+{
+    Settings s = quiet_settings();
+    s.peer_port_random_low = 49152;
+    s.peer_port_random_high = 49160;
+    Engine engine(s);
+    assert(engine.peer_port() >= 49152 && engine.peer_port() <= 49160);
+    engine.stop();
+    // Invalid range falls back to an OS-chosen port (0 in the pack).
+    s.peer_port_random_low = 60000;
+    s.peer_port_random_high = 50000;
+    Engine fallback(s);
+    assert(fallback.peer_port() == 51413);
+    fallback.stop();
+    std::cout << "random port in range OK\n";
+}
+
+void test_message_level_alert_mask()
+{
+    Settings s;
+    s.message_level = "off";
+    assert(make_settings_pack(s).get_int(libtorrent::settings_pack::alert_mask) == 0);
+    s.message_level = "critical";
+    assert(make_settings_pack(s).get_int(libtorrent::settings_pack::alert_mask)
+           == static_cast<int>(libtorrent::alert_category::error));
+    s.message_level = "trace";
+    assert(make_settings_pack(s).get_int(libtorrent::settings_pack::alert_mask)
+           == static_cast<int>(libtorrent::alert_category_t::all()));
+    std::cout << "message-level alert_mask OK\n";
+}
+
 } // namespace
 
 int main()
@@ -93,6 +124,8 @@ int main()
     test_listen_interfaces();
     test_preallocation();
     test_engine_lifecycle();
+    test_random_port_in_range();
+    test_message_level_alert_mask();
     std::cout << "all engine tests passed\n";
     return 0;
 }

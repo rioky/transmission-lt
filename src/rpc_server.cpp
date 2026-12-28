@@ -1059,7 +1059,14 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
                 ++active;
             }
         }
-        return session_get_json(settings_, engine_.session().status(), fields, active,
+        Settings effective = settings_;
+        if (settings_.peer_port_random_on_start)
+        {
+            // Report the port the Engine actually picked, not the
+            // configured base port.
+            effective.peer_port = engine_.peer_port();
+        }
+        return session_get_json(effective, engine_.session().status(), fields, active,
                                 store_.blocklist_size(), session_id_, config_dir_);
     }
 
