@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include <libtorrent/alert_types.hpp>
 #include <libtorrent/bdecode.hpp>
 #include <libtorrent/sha1_hash.hpp>
 #include <libtorrent/torrent_handle.hpp>
@@ -293,6 +294,8 @@ public:
 private:
     void sweep_loop();
     void on_store_alert(libtorrent::alert const* alert);
+    // Writes one resume file in the upstream Transmission format.
+    void write_transmission_resume(libtorrent::save_resume_data_alert const& rd);
     void write_torrents_json(std::vector<TorrentMeta> const& snapshot);
     void load_stats();
     // Stamps meta.edit_date with the current epoch (caller may or

@@ -610,7 +610,9 @@ void append_default_trackers(lt::add_torrent_params& params, Settings const& set
 
 std::string info_hash_hex(lt::sha1_hash const& hash)
 {
-    static constexpr char digits[] = "0123456789ABCDEF";
+    // Lower-case hex: the upstream convention for .torrent / .resume
+    // file names in the shared config dir.
+    static constexpr char digits[] = "0123456789abcdef";
     std::string const binary = hash.to_string();
     std::string out;
     out.reserve(binary.size() * 2);
@@ -709,12 +711,27 @@ AddOutcome TorrentStore::add_metainfo(std::vector<char> const& metainfo, bool pa
         if (!resume_dir_.empty() && has_info_hash)
         {
             // Keep a copy of the .torrent next to the resume files;
-            // `torrent_file` reports it.
+            // `torrent_file` reports it. Also mirror it into
+            // <config>/torrents/ so the upstream daemon finds it
+            // when the two share a config dir.
             meta.torrent_file = resume_dir_ / (info_hash_hex(info_hash) + ".torrent");
             std::ofstream out(meta.torrent_file, std::ios::binary | std::ios::trunc);
             if (out)
             {
                 out.write(metainfo.data(), static_cast<std::streamsize>(metainfo.size()));
+            }
+            std::filesystem::path const shared = resume_dir_.parent_path()
+                / "torrents" / (info_hash_hex(info_hash) + ".torrent");
+            if (shared != meta.torrent_file)
+            {
+                std::error_code sec;
+                std::filesystem::create_directories(shared.parent_path(), sec);
+                std::ofstream shared_out(shared, std::ios::binary | std::ios::trunc);
+                if (shared_out)
+                {
+                    shared_out.write(metainfo.data(),
+                                     static_cast<std::streamsize>(metainfo.size()));
+                }
             }
         }
         metas_.emplace(id, std::move(meta));
@@ -2093,24 +2110,281 @@ std::string hash_hex_upper(libtorrent::sha1_hash const& hash)
     return out;
 }
 
+std::string benc_int(std::int64_t value)
+{
+    return "i" + std::to_string(value) + "e";
+}
+
+std::string benc_string(std::string_view value)
+{
+    return std::to_string(value.size()) + ":" + std::string(value);
+}
+
+std::string benc_string_list(std::vector<std::string> const& values)
+{
+    std::string out = "l";
+    for (auto const& value : values)
+    {
+        out += benc_string(value);
+    }
+    return out + "e";
+}
+
+std::string benc_int_list(std::vector<std::int64_t> const& values)
+{
+    std::string out = "l";
+    for (auto const value : values)
+    {
+        out += benc_int(value);
+    }
+    return out + "e";
+}
+
+// A bencode dict from (key, already-encoded value) pairs, keys
+// sorted for canonical output.
+std::string benc_dict(std::vector<std::pair<std::string, std::string>> entries)
+{
+    std::sort(entries.begin(), entries.end(),
+              [](auto const& a, auto const& b) { return a.first < b.first; });
+    std::string out = "d";
+    for (auto const& [key, value] : entries)
+    {
+        out += benc_string(key);
+        out += value;
+    }
+    return out + "e";
+}
+
 } // namespace
+
+// Writes a .resume in the upstream Transmission format (destination,
+// files, progress bitfields, dnd/priority, limits, ratio/idle,
+// paused, totals), so the two daemons can share one config dir and
+// pick up each other's torrents without re-checking.
+void TorrentStore::write_transmission_resume(lt::save_resume_data_alert const& rd)
+{
+    if (resume_dir_.empty()
+        || !(rd.params.info_hashes.has_v1() || rd.params.info_hashes.has_v2()))
+    {
+        return;
+    }
+    auto const info = rd.handle.torrent_file();
+    if (!info || !info->is_valid())
+    {
+        // No metadata yet (magnet): the Transmission format needs a
+        // file list, so keep the libtorrent resume for these.
+        std::vector<char> const buf = lt::write_resume_data_buf(rd.params);
+        std::string resume_name = hash_hex_upper(rd.params.info_hashes.get_best());
+        std::transform(resume_name.begin(), resume_name.end(), resume_name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::ofstream out(resume_dir_ / (resume_name + ".resume"),
+                          std::ios::binary | std::ios::trunc);
+        if (out)
+        {
+            out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+        }
+        return;
+    }
+    TorrentMeta meta;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto const& entry : metas_)
+        {
+            if (entry.second.has_info_hash && entry.second.info_hash == info->info_hash())
+            {
+                meta = entry.second;
+                break;
+            }
+        }
+    }
+    lt::add_torrent_params const& params = rd.params;
+    int const num_files = info->num_files();
+    std::vector<std::string> files;
+    files.reserve(static_cast<std::size_t>(num_files));
+    for (int i = 0; i < num_files; ++i)
+    {
+        files.push_back(info->files().file_path(lt::file_index_t(i), ""));
+    }
+    std::vector<std::int64_t> dnd(static_cast<std::size_t>(num_files), 0);
+    std::vector<std::int64_t> priority(static_cast<std::size_t>(num_files), 0);
+    for (int i = 0; i < num_files; ++i)
+    {
+        if (static_cast<std::size_t>(i) < params.file_priorities.size())
+        {
+            std::uint8_t const raw = static_cast<std::uint8_t>(params.file_priorities[static_cast<std::size_t>(i)]);
+            dnd[static_cast<std::size_t>(i)] = raw == 0 ? 1 : 0; // dont_download
+            priority[static_cast<std::size_t>(i)] = raw == 7 ? 1 : (raw <= 1 ? -1 : 0);
+        }
+    }
+    std::vector<std::int64_t> mtimes(static_cast<std::size_t>(num_files), 0);
+    int const num_pieces = info->num_pieces();
+    std::string pieces = "none";
+    std::string blocks = "none";
+    if (num_pieces > 0 && (!params.have_pieces.empty() || !params.unfinished_pieces.empty()))
+    {
+        bool all = true;
+        bool any = false;
+        for (int piece = 0; piece < num_pieces; ++piece)
+        {
+            bool const have = !params.have_pieces.empty()
+                && params.have_pieces.get_bit(lt::piece_index_t(static_cast<std::int32_t>(piece)));
+            all = all && have;
+            any = any || have;
+        }
+        if (all)
+        {
+            pieces = "all";
+        }
+        else if (any)
+        {
+            std::string bits((static_cast<std::size_t>(num_pieces) + 7) / 8, '\0');
+            for (int piece = 0; piece < num_pieces; ++piece)
+            {
+                if (params.have_pieces.get_bit(lt::piece_index_t(static_cast<std::int32_t>(piece))))
+                {
+                    bits[static_cast<std::size_t>(piece) / 8] = static_cast<char>(
+                        bits[static_cast<std::size_t>(piece) / 8]
+                        | (1u << (7 - (static_cast<std::size_t>(piece) % 8))));
+                }
+            }
+            pieces = bits;
+        }
+        // Fine-grained 16 KiB `blocks` bitfield: complete pieces set
+        // every block, unfinished pieces set their downloaded blocks.
+        // This is what lets the other daemon resume mid-piece.
+        constexpr std::int64_t kBlockSize = 16384;
+        std::int64_t const total_size = info->total_size();
+        std::int64_t const piece_length = info->piece_length();
+        std::int64_t const total_blocks =
+            total_size > 0 ? (total_size + kBlockSize - 1) / kBlockSize : 0;
+        if (total_blocks > 0 && piece_length > 0)
+        {
+            std::string block_bits((static_cast<std::size_t>(total_blocks) + 7) / 8, '\0');
+            auto set_block = [&block_bits](std::int64_t block) {
+                block_bits[static_cast<std::size_t>(block) / 8] = static_cast<char>(
+                    block_bits[static_cast<std::size_t>(block) / 8]
+                    | (1u << (7 - (static_cast<std::size_t>(block) % 8))));
+            };
+            for (int piece = 0; piece < num_pieces; ++piece)
+            {
+                std::int64_t const piece_start = static_cast<std::int64_t>(piece) * piece_length;
+                std::int64_t const piece_end =
+                    std::min(total_size, piece_start + piece_length);
+                std::int64_t const first_block = piece_start / kBlockSize;
+                std::int64_t const num_blocks =
+                    (piece_end - piece_start + kBlockSize - 1) / kBlockSize;
+                if (!params.have_pieces.empty()
+                    && params.have_pieces.get_bit(lt::piece_index_t(static_cast<std::int32_t>(piece))))
+                {
+                    for (std::int64_t b = 0; b < num_blocks; ++b)
+                    {
+                        set_block(first_block + b);
+                    }
+                }
+                else if (auto const it = params.unfinished_pieces.find(
+                             lt::piece_index_t(static_cast<std::int32_t>(piece)));
+                         it != params.unfinished_pieces.end())
+                {
+                    for (std::int64_t b = 0; b < num_blocks; ++b)
+                    {
+                        if (it->second.get_bit(static_cast<int>(b)))
+                        {
+                            set_block(first_block + b);
+                        }
+                    }
+                }
+            }
+            bool blocks_all = true;
+            bool blocks_any = false;
+            for (unsigned char byte : block_bits)
+            {
+                blocks_all = blocks_all && byte == 0xff;
+                blocks_any = blocks_any || byte != 0;
+            }
+            // The last byte may hold padding bits: treat a fully set
+            // used range as "all" only when every used block is set.
+            if (blocks_all && (total_blocks % 8) != 0)
+            {
+                unsigned char const used_mask =
+                    static_cast<unsigned char>(0xffu << (8 - (total_blocks % 8)));
+                blocks_all = (static_cast<unsigned char>(block_bits.back()) & ~used_mask) == 0;
+            }
+            blocks = blocks_all ? "all" : (blocks_any ? block_bits : "none");
+        }
+    }
+    std::string const destination = !params.save_path.empty()
+        ? params.save_path
+        : (meta.download_dir.empty() ? std::string{} : meta.download_dir.string());
+    auto const speed_dict = [](bool enabled, std::int64_t bps) {
+        return benc_dict({
+            {"speed-Bps", benc_int(bps)},
+            {"use-global-speed-limit", benc_int(enabled ? 0 : 1)},
+            {"use-speed-limit", benc_int(enabled ? 1 : 0)},
+        });
+    };
+    std::vector<std::pair<std::string, std::string>> entries;
+    entries.emplace_back("activity-date", benc_int(0));
+    entries.emplace_back("added-date", benc_int(meta.added_date != 0 ? meta.added_date
+        : static_cast<std::int64_t>(params.added_time)));
+    entries.emplace_back("bandwidth-priority", benc_int(meta.bandwidth_priority));
+    entries.emplace_back("corrupt", benc_int(0));
+    entries.emplace_back("destination", benc_string(destination));
+    entries.emplace_back("done-date", benc_int(static_cast<std::int64_t>(params.completed_time)));
+    entries.emplace_back("downloaded", benc_int(params.total_downloaded));
+    entries.emplace_back("downloading-time-seconds", benc_int(params.active_time));
+    entries.emplace_back("files", benc_string_list(files));
+    entries.emplace_back("group", benc_string(meta.group));
+    entries.emplace_back("idle-limit", benc_dict({
+        {"idle-limit", benc_int(meta.seed_idle_limit)},
+        {"idle-mode", benc_int(meta.seed_idle_mode)},
+    }));
+    entries.emplace_back("labels", benc_string_list(meta.labels));
+    int const max_peers = meta.has_peer_limit ? (meta.peer_limit < 0 ? 65535 : meta.peer_limit) : 65535;
+    entries.emplace_back("max-peers", benc_int(max_peers));
+    entries.emplace_back("name", benc_string(!meta.name.empty() ? meta.name : info->name()));
+    entries.emplace_back("paused", benc_int(bool(params.flags & lt::torrent_flags::paused) ? 1 : 0));
+    entries.emplace_back("priority", benc_int_list(priority));
+    entries.emplace_back("progress", benc_dict({
+        {"blocks", benc_string(blocks)},
+        {"mtimes", benc_int_list(mtimes)},
+        {"pieces", benc_string(pieces)},
+    }));
+    char ratio_text[32];
+    std::snprintf(ratio_text, sizeof(ratio_text), "%.6f", meta.seed_ratio_limit);
+    entries.emplace_back("ratio-limit", benc_dict({
+        {"ratio-limit", benc_string(ratio_text)},
+        {"ratio-mode", benc_int(meta.seed_ratio_mode)},
+    }));
+    entries.emplace_back("seeding-time-seconds", benc_int(params.seeding_time));
+    entries.emplace_back("sequential_download", benc_int(meta.sequential_download ? 1 : 0));
+    entries.emplace_back("sequential_download_from_piece",
+                         benc_int(meta.sequential_download
+                                      ? std::max(0, meta.sequential_download_from_piece) : 0));
+    entries.emplace_back("speed-limit-down",
+                         speed_dict(meta.has_download_limit && meta.download_limited,
+                                    meta.has_download_limit ? meta.download_limit * 1024 : 0));
+    entries.emplace_back("speed-limit-up",
+                         speed_dict(meta.has_upload_limit && meta.upload_limited,
+                                    meta.has_upload_limit ? meta.upload_limit * 1024 : 0));
+    entries.emplace_back("dnd", benc_int_list(dnd));
+    entries.emplace_back("uploaded", benc_int(params.total_uploaded));
+    // Lower-case hex, the upstream file-name convention.
+    std::string resume_name = hash_hex_upper(params.info_hashes.get_best());
+    std::transform(resume_name.begin(), resume_name.end(), resume_name.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::ofstream out(resume_dir_ / (resume_name + ".resume"),
+                      std::ios::binary | std::ios::trunc);
+    if (out)
+    {
+        out << benc_dict(std::move(entries));
+    }
+}
 
 void TorrentStore::on_store_alert(libtorrent::alert const* alert)
 {
     if (auto const* rd = lt::alert_cast<lt::save_resume_data_alert>(alert))
     {
-        if (!resume_dir_.empty()
-            && (rd->params.info_hashes.has_v1() || rd->params.info_hashes.has_v2()))
-        {
-            std::vector<char> const buf = lt::write_resume_data_buf(rd->params);
-            std::ofstream out(resume_dir_ / (hash_hex_upper(rd->params.info_hashes.get_best())
-                                             + ".resume"),
-                              std::ios::binary | std::ios::trunc);
-            if (out)
-            {
-                out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
-            }
-        }
+        write_transmission_resume(*rd);
         pending_resumes_.fetch_sub(1);
         return;
     }
@@ -2614,8 +2888,10 @@ void TorrentStore::restore_resume()
                 loaded.emplace(bytes.data(), static_cast<int>(bytes.size()), lec);
                 return !lec;
             };
-            if (try_load(resume_dir_ / (hash_hex_upper(params.info_hashes.get_best())
-                                        + ".torrent"))
+            std::string torrent_name = hash_hex_upper(params.info_hashes.get_best());
+            std::transform(torrent_name.begin(), torrent_name.end(), torrent_name.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (try_load(resume_dir_ / (torrent_name + ".torrent"))
                 || try_load(resume_path.parent_path().parent_path() / "torrents"
                             / (resume_path.stem().string() + ".torrent")))
             {

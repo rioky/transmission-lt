@@ -99,6 +99,32 @@ GUI (Qt/Gtk/web) comes last; the daemon + RPC are the product.
    (`group-get`/`group-set`, persisted in `groups.json`, limits
    applied to members); the alt-speed schedule toggles session
    rate limits in the sweep; `session-close` stops the daemon.
+- **M10 - rpc-url prefix, SHA1 password.** `rpc-url` is treated as
+   an upstream prefix (both `/transmission/` and `/transmission/rpc`
+   accepted); `rpc-password` compares as a SHA1 hex digest when it
+   is 40 hex chars, else verbatim.
+- **M11 - legacy resume restore.** Startup also reads upstream
+   Transmission `resume/*.resume` + `torrents/*.torrent` (including
+   the sibling `transmission-daemon` config), so a shared config
+   dir needs no import pass.
+- **M12 - tracker_stats legacy keys.** `lastAnnounce*`/`lastScrape*`
+   aliases alongside `announce_last_*`/`scrape_last_*` (upstream
+   `rpcimpl.cc` uses only the legacy camelCase keys).
+- **M13 - shared config dir.** The Arch user service uses
+   `~/.config/transmission-daemon` for both daemons, with
+   `Conflicts=transmission-daemon.service` so they never run at once.
+- **M14 - files after restore, slimmer tracker_stats.** `info` is
+   queried via `handle.torrent_file()` and `.torrent` files are
+   reloaded on restore, so `files`/`file_stats` are populated
+   immediately; `tracker_stats` emits snake_case + legacy only.
+- **M15 - one resume format.** `save_resume_data_alert` is written
+   as an upstream Transmission `.resume` (bencode: destination,
+   files, `progress` `blocks` 16 KiB bitfield + `pieces`, `dnd` /
+   `priority`, limits, ratio/idle, paused, totals), lower-case hex
+   file names, and `.torrent` copies mirrored into `torrents/`.
+   Verified on ai-cuda: lt -> upstream and upstream -> lt on the
+   same copied config, 1816 torrents, 227 complete, 0 pct
+   mismatches either way.
 
 ## Build
 
