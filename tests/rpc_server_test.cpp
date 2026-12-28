@@ -1937,7 +1937,7 @@ void test_m26()
                     {{"magnet-link", magnet}, {"paused", true}});
     int const magnet_id = args["torrent-added"]["id"].get<int>();
     auto const now = std::chrono::steady_clock::now();
-    store.scrape_paused_torrents(now);
+    store.scrape_all_torrents(now);
     bool scraped = false;
     for (int i = 0; i < 300 && !scraped; ++i)
     {
@@ -1954,24 +1954,54 @@ void test_m26()
     int const after_first = scrape_server.requests.load();
     assert(after_first >= 1);
     // Interval gate: an immediate re-drive sends nothing.
-    store.scrape_paused_torrents(now);
+    store.scrape_all_torrents(now);
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
     assert(scrape_server.requests.load() == after_first);
     // Disabled: no scrape even past the interval.
     settings.scrape_paused_torrents_enabled = false;
     store.set_settings(settings);
-    store.scrape_paused_torrents(now + std::chrono::hours{1});
+    store.scrape_all_torrents(now + std::chrono::hours{1});
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
     assert(scrape_server.requests.load() == after_first);
     // Re-enabled and past the interval: scrapes again.
     settings.scrape_paused_torrents_enabled = true;
     store.set_settings(settings);
-    store.scrape_paused_torrents(now + std::chrono::hours{1});
+    store.scrape_all_torrents(now + std::chrono::hours{1});
     for (int i = 0; i < 40 && scrape_server.requests.load() <= after_first; ++i)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
     }
     assert(scrape_server.requests.load() > after_first);
+
+    // Running torrents scrape even when scrape-paused-torrents-enabled
+    // is off (the flag gates paused torrents only).
+    settings.scrape_paused_torrents_enabled = false;
+    store.set_settings(settings);
+    std::string const running_hash = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    auto const running_magnet = "magnet:?xt=urn:btih:" + running_hash
+        + "&dn=M26+Running&tr=udp%3A%2F%2F127.0.0.1%3A"
+        + std::to_string(scrape_server.port) + "%2Fannounce";
+    args = rpc_call(port, session_id, "torrent-add",
+                    {{"magnet-link", running_magnet}, {"paused", false}});
+    int const running_id = args["torrent-added"]["id"].get<int>();
+    auto const before_running = scrape_server.requests.load();
+    store.scrape_all_torrents(now);
+    bool running_scraped = false;
+    for (int i = 0; i < 100 && !running_scraped; ++i)
+    {
+        auto const times = store.tracker_times();
+        auto const it = times.find({running_id, tracker_url});
+        running_scraped = it != times.end() && it->second.scrape_last > 0
+            && it->second.scrape_peer_count == 5;
+        if (!running_scraped)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+    }
+    assert(running_scraped);
+    assert(scrape_server.requests.load() > before_running);
+    settings.scrape_paused_torrents_enabled = true;
+    store.set_settings(settings);
 
     // announce_last_result comes from the alert log, not the live
     // announce_entry: starting the magnet makes the local UDP

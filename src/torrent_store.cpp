@@ -870,21 +870,18 @@ double effective_idle_limit_minutes(TorrentMeta const& meta, Settings const& set
     }
 }
 
-// scrape-paused-torrents-enabled: libtorrent scrapes paused torrents
-// only while they are auto_managed, and this store clears that flag so
-// the own queue stays authoritative. So scrape explicitly: at most
-// one request per 1800 s (the interval rpc_fields reports as
-// next_scrape_time), paused torrents with trackers only.
-void TorrentStore::scrape_paused_torrents(std::chrono::steady_clock::time_point now)
+// libtorrent scrapes paused torrents only while they are
+// auto_managed, and this store clears that flag so the own queue
+// stays authoritative. So scrape explicitly: at most one request
+// per 1800 s (the interval rpc_fields reports as next_scrape_time).
+// Running torrents scrape unconditionally; paused ones only when
+// scrape-paused-torrents-enabled is set.
+void TorrentStore::scrape_all_torrents(std::chrono::steady_clock::time_point now)
 {
     Settings settings;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         settings = settings_;
-    }
-    if (!settings.scrape_paused_torrents_enabled)
-    {
-        return;
     }
     for (auto const& meta : this->metas())
     {
@@ -894,7 +891,8 @@ void TorrentStore::scrape_paused_torrents(std::chrono::steady_clock::time_point 
             continue;
         }
         lt::torrent_status const status = found->status();
-        if (!(status.flags & lt::torrent_flags::paused) || found->trackers().empty())
+        bool const paused = (status.flags & lt::torrent_flags::paused) != 0;
+        if (found->trackers().empty() || (paused && !settings.scrape_paused_torrents_enabled))
         {
             continue;
         }
@@ -924,7 +922,7 @@ void TorrentStore::scrape_paused_torrents(std::chrono::steady_clock::time_point 
 
 void TorrentStore::enforce_limits(std::chrono::steady_clock::time_point now)
 {
-    scrape_paused_torrents(now);
+    scrape_all_torrents(now);
     Settings settings;
     {
         std::lock_guard<std::mutex> lock(mutex_);

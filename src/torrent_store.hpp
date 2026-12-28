@@ -331,12 +331,13 @@ public:
     // `id` (the sweep's last_activity_ baseline); nullopt when the
     // sweep has not seen activity for it yet.
     std::optional<std::int64_t> idle_seconds_since_activity(int id) const;
-    // scrape-paused-torrents-enabled: scrape paused torrents at most
-    // once per 1800 s. libtorrent auto-scrapes only auto_managed
-    // torrents, and this store clears that flag, so the 15 s sweep
-    // drives it explicitly. `now` is steady_clock so tests can drive
-    // the interval; the sweep passes the real clock.
-    void scrape_paused_torrents(std::chrono::steady_clock::time_point now);
+    // Scrape torrents at most once per 1800 s: running torrents
+    // unconditionally, paused ones only when
+    // scrape-paused-torrents-enabled is set. libtorrent auto-scrapes
+    // only auto_managed torrents, and this store clears that flag, so
+    // the 15 s sweep drives it explicitly. `now` is steady_clock so
+    // tests can drive the interval; the sweep passes the real clock.
+    void scrape_all_torrents(std::chrono::steady_clock::time_point now);
     // Resumes queued torrents inside the active slots (first
     // download-queue-size / seed-queue-size, or all when the queue
     // is disabled) and pauses the rest. Called after every queue
@@ -391,7 +392,7 @@ private:
     std::atomic<bool> sweep_running_{false};
     // Last observed activity (download/upload rate > 0) per id.
     std::map<int, std::chrono::steady_clock::time_point> last_activity_;
-    // Last scrape_paused_torrents() request per id (steady_clock).
+    // Last scrape_all_torrents() request per id (steady_clock).
     std::map<int, std::chrono::steady_clock::time_point> last_scrape_request_;
     std::size_t blocklist_count_ = 0;
     std::int64_t blocklist_updated_ = 0;
