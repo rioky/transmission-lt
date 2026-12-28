@@ -841,13 +841,21 @@ nlohmann::json torrent_get_json(
                 }
                 bool const updating = live != nullptr && live->updating;
                 bool const succeeded = live != nullptr && live->fails == 0 && live->last_error == libtorrent::error_code{};
-                int announce_state = 0; // 0 none, 1 waiting, 2 working, 3 error
-                if (updating) announce_state = 1;
-                else if (live != nullptr && entry.verified) announce_state = 2;
-                else if (live != nullptr && live->fails > 0) announce_state = 3;
+                std::int64_t next_announce = live != nullptr ? epoch_from_clock_time(live->next_announce) : 0;
+                // tr_tracker_state: 0 inactive, 1 waiting, 2 queued, 3 active.
+                // epoch_from_clock_time() returns 0 when next_announce is
+                // unset or in the past, so > now means an announce is due
+                // in the future.
+                int announce_state = 0; // no live entry
+                if (live != nullptr)
+                {
+                    if (updating) announce_state = 3;
+                    else if (next_announce > static_cast<std::int64_t>(std::time(nullptr))) announce_state = 1;
+                    else if (live->fails > 0) announce_state = 2;
+                    else announce_state = 1;
+                }
                 int scrape_state = (live != nullptr
                     && (live->scrape_complete >= 0 || live->scrape_incomplete >= 0)) ? 2 : 0;
-                std::int64_t next_announce = live != nullptr ? epoch_from_clock_time(live->next_announce) : 0;
                 put_nested(stats, "announce_state", static_cast<std::int64_t>(announce_state));
                 put_nested(stats, "scrape_state", static_cast<std::int64_t>(scrape_state));
                 // Last_* times come from the store's alert log

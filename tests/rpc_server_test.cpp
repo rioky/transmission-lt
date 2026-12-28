@@ -17,6 +17,7 @@
 #include <libtorrent/create_torrent.hpp>
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/file_storage.hpp>
+#include <libtorrent/session.hpp>
 #include <libtorrent/settings_pack.hpp>
 #include <libtorrent/torrent_flags.hpp>
 
@@ -1918,6 +1919,93 @@ void test_m27()
     std::cout << "m27 OK\n";
 }
 
+void test_m28()
+{
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m28-cfg";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m28-test";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    settings.download_queue_enabled = true;
+    settings.download_queue_size = 1;
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+    int const first = add_magnet_paused(port, session_id,
+        std::string(40, '9'), "M28+First");
+    int const second = add_magnet_paused(port, session_id,
+        std::string(40, 'E'), "M28+Second");
+    // A paused magnet has no listen-socket endpoints yet, so there is
+    // no live announce entry: announce_state stays 0 (inactive).
+    // Once started, endpoints appear and the state is 1 (waiting),
+    // 2 (queued) or 3 (active) -- never 0. (The old mapping returned
+    // 1/2/3 for updating/verified/fails, i.e. it called an announce
+    // in flight "waiting" and a failed one "error".)
+    auto tracker = get_torrent(port, session_id, first, {"tracker_stats"});
+    assert(tracker["tracker_stats"].is_array());
+    assert(!tracker["tracker_stats"].empty());
+    std::cout << "m28 paused announce_state=" << tracker["tracker_stats"][0]["announce_state"]
+              << " next_announce_time=" << tracker["tracker_stats"][0]["next_announce_time"]
+              << " announce_last_result=" << tracker["tracker_stats"][0]["announce_last_result"]
+              << " announce_last_succeeded=" << tracker["tracker_stats"][0]["announce_last_succeeded"]
+              << " has_announced=" << tracker["tracker_stats"][0]["has_announced"] << '\n';
+    assert(tracker["tracker_stats"][0]["announce_state"] == 0);
+    // Report status + queue_position for both torrents (asserts are
+    // no-ops in the Release build, so the print is the evidence there).
+    auto check_queue = [&](char const* stage, int active, int waiting) {
+        auto const active_status = get_torrent(port, session_id, active, {"status"})["status"];
+        auto const waiting_status = get_torrent(port, session_id, waiting, {"status"})["status"];
+        std::cout << "m28 " << stage << ": active status=" << active_status
+                  << " queue_position=" << queue_position_helper(port, session_id, active)
+                  << " waiting status=" << waiting_status
+                  << " queue_position=" << queue_position_helper(port, session_id, waiting) << '\n';
+        assert(active_status == 4);
+        assert(waiting_status == 3);
+        assert(queue_position_helper(port, session_id, active) == 0);
+        assert(queue_position_helper(port, session_id, waiting) == 1);
+    };
+    rpc_call(port, session_id, "torrent-start",
+             {{"ids", nlohmann::json::array({first, second})}});
+    // Only the front torrent is active; the second waits in the
+    // download queue (status 3, queue_position 1).
+    check_queue("after start", first, second);
+    // The active torrent now has a live announce entry: state is
+    // waiting / queued / active (1-3), timing-dependent which.
+    tracker = get_torrent(port, session_id, first, {"tracker_stats"});
+    assert(!tracker["tracker_stats"].empty());
+    std::cout << "m28 started announce_state=" << tracker["tracker_stats"][0]["announce_state"]
+              << " next_announce_time=" << tracker["tracker_stats"][0]["next_announce_time"]
+              << " announce_last_result=" << tracker["tracker_stats"][0]["announce_last_result"]
+              << " announce_last_succeeded=" << tracker["tracker_stats"][0]["announce_last_succeeded"] << '\n';
+    auto const started_state = tracker["tracker_stats"][0]["announce_state"].get<int>();
+    assert(started_state >= 1 && started_state <= 3);
+    // Re-starting the queued torrent keeps its place (upstream parity):
+    // it does not jump the queue.
+    rpc_call(port, session_id, "torrent-start",
+             {{"ids", nlohmann::json::array({second})}});
+    check_queue("after re-start of queued", first, second);
+    // torrent-start-now promotes the second and demotes the first.
+    rpc_call(port, session_id, "torrent-start-now",
+             {{"ids", nlohmann::json::array({second})}});
+    check_queue("after start-now", second, first);
+    server.stop();
+    engine.stop();
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::cout << "m28 OK\n";
+}
+
 int queue_position_helper(int port, std::string const& session_id, int id)
 {
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
@@ -1949,6 +2037,7 @@ int main()
     test_m25();
     test_m26();
     test_m27();
+    test_m28();
 #if defined(_WIN32)
     WSACleanup();
 #endif

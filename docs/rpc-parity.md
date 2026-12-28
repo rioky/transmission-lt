@@ -265,8 +265,10 @@ upstream, plus the extra `scrape_last_peer_count` here),
 Live state from `handle::trackers()` (`announce_entry`); `last_*`
 times/counts from the alert-log `TrackerTimes`. `scrape_last_result`
 is always `""`; `next_scrape_time` is last scrape + 1800 s (falling
-back to `next_announce_time`). State enums are mapped from
-`announce_entry` flags, counts stay `-1` when unknown.
+back to `next_announce_time`). `announce_state` follows upstream
+`tr_tracker_state`: 0 inactive (no live entry), 3 active
+(`updating`), 1 waiting (`next_announce` in the future), 2 queued
+(due now, `fails > 0`), otherwise 1. Counts stay `-1` when unknown.
 
 `webseeds_ex` (3): `url` from `entry`, `is_downloading` /
 `download_bytes_per_second` placeholders (`false` / `0`; no per-webseed
