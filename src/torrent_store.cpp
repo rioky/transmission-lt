@@ -3529,6 +3529,22 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             params.have_pieces.clear();
             params.unfinished_pieces.clear();
         }
+        else if (params.have_pieces.empty() && params.unfinished_pieces.empty())
+        {
+            // A completed torrent whose resume lost its pieces bitfield
+            // (saved before the first file check finished) would
+            // otherwise re-hash every file on each restart; paused
+            // ones never even start the check, so it repeats forever.
+            // seed_mode trusts the resume and verifies only file
+            // sizes, falling back to a full check on a short file.
+            std::int64_t const total = ti.total_size();
+            if (total > 0
+                && (root.dict_find_int_value("done-date", 0) != 0
+                    || root.dict_find_int_value("downloaded", 0) >= total))
+            {
+                params.flags |= lt::torrent_flags::seed_mode;
+            }
+        }
     }
     // File priorities: `dnd` (do-not-download) beats `priority`
     // (-1 low / 0 normal / 1 high), mirroring set_file_priority.
