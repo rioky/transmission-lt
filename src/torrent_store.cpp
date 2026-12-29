@@ -1514,6 +1514,28 @@ void TorrentStore::refresh_queue_activation()
     };
     apply(download, true);
     apply(seed, false);
+    save_queue();
+}
+
+void TorrentStore::save_queue()
+{
+    if (resume_dir_.empty())
+    {
+        return;
+    }
+    nlohmann::json doc;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        doc["download"] = download_queue_;
+        doc["seed"] = seed_queue_;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(resume_dir_.parent_path(), ec);
+    std::ofstream out(resume_dir_.parent_path() / "queue.json", std::ios::trunc);
+    if (out)
+    {
+        out << doc.dump(2) << '\n';
+    }
 }
 
 std::optional<TorrentMeta> TorrentStore::meta(int id) const
@@ -3723,6 +3745,44 @@ void TorrentStore::restore_resume()
         }
     }
     std::error_code ec;
+    // Queue order saved by the previous run (queue.json); restored
+    // after the resume loop, since restore enqueues in directory
+    // order. Ids are only meaningful within this run: stale ones
+    // (removed torrents) are dropped by the membership check.
+    std::vector<int> saved_download_queue;
+    std::vector<int> saved_seed_queue;
+    {
+        std::ifstream in(resume_dir_.parent_path() / "queue.json");
+        if (in)
+        {
+            try
+            {
+                nlohmann::json doc;
+                in >> doc;
+                if (doc.is_object())
+                {
+                    auto const collect = [](nlohmann::json const& doc, char const* key,
+                                            std::vector<int>& out) {
+                        if (doc.contains(key) && doc.at(key).is_array())
+                        {
+                            for (auto const& v : doc.at(key))
+                            {
+                                if (v.is_number_integer())
+                                {
+                                    out.push_back(v.get<int>());
+                                }
+                            }
+                        }
+                    };
+                    collect(doc, "download", saved_download_queue);
+                    collect(doc, "seed", saved_seed_queue);
+                }
+            }
+            catch (...)
+            {
+            }
+        }
+    }
     // Hash stems already restored (resume files are named by hash),
     // so a legacy Transmission config does not double-add torrents
     // this store already has in its own resume format.
@@ -3938,6 +3998,52 @@ void TorrentStore::restore_resume()
                 {
                     process_resume_file(entry.path());
                 }
+            }
+        }
+    }
+    // Restore the saved queue order: restore enqueued in
+    // directory order, so re-place ids in the order queue.json
+    // recorded, keeping each id in the queue it was restored
+    // into (a torrent that finished downloading meanwhile stays
+    // in the download queue). Ids not in the saved file keep
+    // their restore order, appended after the saved ones.
+    if (!saved_download_queue.empty() || !saved_seed_queue.empty())
+    {
+        std::vector<int> current_download;
+        std::vector<int> current_seed;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            current_download = download_queue_;
+            current_seed = seed_queue_;
+            download_queue_.clear();
+            seed_queue_.clear();
+            std::set<int> placed;
+            auto const in_queue = [](std::vector<int> const& queue, int id) {
+                return std::find(queue.begin(), queue.end(), id) != queue.end();
+            };
+            auto const place = [&](int id, bool seed_queue) {
+                if (placed.count(id) == 0
+                    && in_queue(seed_queue ? current_seed : current_download, id))
+                {
+                    placed.insert(id);
+                    enqueue_locked(id, seed_queue);
+                }
+            };
+            for (int id : saved_download_queue)
+            {
+                place(id, false);
+            }
+            for (int id : saved_seed_queue)
+            {
+                place(id, true);
+            }
+            for (int id : current_download)
+            {
+                place(id, false);
+            }
+            for (int id : current_seed)
+            {
+                place(id, true);
             }
         }
     }

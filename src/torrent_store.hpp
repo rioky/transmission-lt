@@ -430,6 +430,9 @@ private:
     std::vector<std::string> removed_;
     std::vector<int> download_queue_; // ids in order, front first
     std::vector<int> seed_queue_;
+    // Writes download_queue_ / seed_queue_ to queue.json next to the
+    // resume dir (upstream layout), so order survives a restart.
+    void save_queue();
     std::int64_t files_added_ = 0;
     StatsBase stats_base_{};
     std::map<std::string, BandwidthGroup> groups_;

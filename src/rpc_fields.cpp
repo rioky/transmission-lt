@@ -834,11 +834,27 @@ nlohmann::json torrent_get_json(
                 put_nested(stats, "tier", static_cast<std::int64_t>(entry.tier));
                 put_nested(stats, "sitename", url_host(entry.url));
                 put_nested(stats, "host", url_host(entry.url));
-                // Live state lives in the first endpoint's v1 hash.
+                // A tracker URL may resolve to several endpoints; the
+                // first is not necessarily the one that announced (a
+                // local socket can be skipped after a global one
+                // succeeded). Prefer an updating endpoint, then the
+                // one whose next_announce is furthest out.
                 libtorrent::announce_infohash const* live = nullptr;
-                if (!entry.endpoints.empty())
+                std::int64_t best_next_announce = -1;
+                bool best_updating = false;
+                for (auto const& endpoint : entry.endpoints)
                 {
-                    live = &entry.endpoints.front().info_hashes[libtorrent::protocol_version::V1];
+                    auto const& candidate = endpoint.info_hashes[libtorrent::protocol_version::V1];
+                    std::int64_t const candidate_next = epoch_from_clock_time(candidate.next_announce);
+                    if (live == nullptr
+                        || (candidate.updating && !best_updating)
+                        || (candidate.updating == best_updating
+                            && candidate_next > best_next_announce))
+                    {
+                        live = &candidate;
+                        best_updating = candidate.updating;
+                        best_next_announce = candidate_next;
+                    }
                 }
                 bool const updating = live != nullptr && live->updating;
                 bool const succeeded = live != nullptr && live->fails == 0 && live->last_error == libtorrent::error_code{};
