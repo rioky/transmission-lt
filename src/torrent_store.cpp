@@ -1714,30 +1714,35 @@ void TorrentStore::clear_partial_file(libtorrent::torrent_handle const& handle,
     }
 }
 
+void TorrentStore::start_one(int id)
+{
+    if (auto const found = handle(id))
+    {
+        bool const seed_queue = handle_is_seeding(*found);
+        found->resume();
+        clear_partial_files(*found);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto const it = metas_.find(id); it != metas_.end())
+        {
+            it->second.start_date = now_epoch_seconds();
+            // Append only when not already queued: re-starting a
+            // torrent keeps its existing place.
+            bool const already = std::find(download_queue_.begin(), download_queue_.end(), id)
+                    != download_queue_.end()
+                || std::find(seed_queue_.begin(), seed_queue_.end(), id) != seed_queue_.end();
+            if (!already)
+            {
+                enqueue_locked(id, seed_queue);
+            }
+        }
+    }
+}
+
 void TorrentStore::start(std::vector<int> const& ids)
 {
     for (int const id : ids)
     {
-        if (auto const found = handle(id))
-        {
-            bool const seed_queue = handle_is_seeding(*found);
-            found->resume();
-            clear_partial_files(*found);
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (auto const it = metas_.find(id); it != metas_.end())
-            {
-                it->second.start_date = now_epoch_seconds();
-                // Append only when not already queued: re-starting a
-                // torrent keeps its existing place.
-                bool const already = std::find(download_queue_.begin(), download_queue_.end(), id)
-                        != download_queue_.end()
-                    || std::find(seed_queue_.begin(), seed_queue_.end(), id) != seed_queue_.end();
-                if (!already)
-                {
-                    enqueue_locked(id, seed_queue);
-                }
-            }
-        }
+        start_one(id);
     }
     refresh_queue_activation();
 }
@@ -3685,7 +3690,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
     }
     if (!paused)
     {
-        start({id});
+        start_one(id);
     }
     return true;
 }
@@ -3902,7 +3907,7 @@ void TorrentStore::restore_resume()
         // queue membership for active torrents.
         if (!bool(st.flags & lt::torrent_flags::paused))
         {
-            start({id});
+            start_one(id);
         }
     };
     for (auto const& entry : std::filesystem::directory_iterator(resume_dir_, ec))
@@ -3931,6 +3936,9 @@ void TorrentStore::restore_resume()
             }
         }
     }
+    // Restore enqueued via start_one() without refreshing; apply the
+    // queue limits once now instead of once per restored torrent.
+    refresh_queue_activation();
 }
 
 // --- blocklist (M4) ----------------------------------------------------------

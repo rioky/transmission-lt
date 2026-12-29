@@ -343,6 +343,10 @@ public:
     // is disabled) and pauses the rest. Called after every queue
     // mutation so promotion is real, not just a reported position.
     void refresh_queue_activation();
+    // One torrent's share of start(): resume + enqueue, without the
+    // queue-wide refresh. Restore uses it per torrent and refreshes
+    // once at the end; start() loops it and refreshes once too.
+    void start_one(int id);
 private:
     void sweep_loop();
     void on_store_alert(libtorrent::alert const* alert);
