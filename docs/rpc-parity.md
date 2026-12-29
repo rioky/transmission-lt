@@ -126,8 +126,8 @@ means a side map keyed by torrent (persisted in the resume file).
 | `session_stats` | No | core | none → `active_torrent_count`, `paused_torrent_count`, `torrent_count`, `download_speed`, `upload_speed`, `current_stats`, `cumulative_stats` (each 5 fields: `uploaded_bytes`, `downloaded_bytes`, `files_added`, `seconds_active`, `session_count`) | own counters + `session::get_status()` rates; `files_added` / `seconds_active` own |
 | `session_close` | No | second | none | own flag → main loop shuts down |
 | `queue_move_top` / `queue_move_up` / `queue_move_down` / `queue_move_bottom` | No | core | `ids` | own download/seed queue order (§2 `queue_position`) |
-| `blocklist_update` | No | core | none → `total-size`, `last-updated-time` | fetch `blocklist_url`, parse into `lt::ip_filter`, apply per handle |
-| `blocklist_size` | No | core | none → `total-size`, `last-updated-time` | extra (not upstream): same values as `blocklist_update`, without refetching |
+| `blocklist_update` | No | core | none → `blocklist_size` (plus hyphenated spelling) | fetch `blocklist_url`, parse into `lt::ip_filter`, apply per handle |
+| `blocklist_size` | No | core | none → `total_size`, `last_updated_time` (all spellings) | extra (not upstream): current rule count and last fetch time, without refetching |
 | `port_test` | Yes | core | `ip_protocol?: ipv4\|ipv6` → `port_is_open`, `ip_protocol?` | DNS A-query from the peer port (ephemeral if held), reply matched by transaction id, 2 s per server; IPv4: 8.8.8.8:53 then 1.1.1.1:53, IPv6: Google/Cloudflare DNS — proves the router forwards the peer port |
 | `free_space` | Yes | core | `path` → `path`, `size_bytes`, `total_size` | `statvfs` on `path` |
 | `group_get` | No | second | `name?` (string or array) → `group` array of 6-field objects | own bandwidth groups |
