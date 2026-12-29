@@ -1,3 +1,11 @@
+transmission-lt (0.2.2-1) unstable; urgency=medium
+
+  * M39-M42: audit fixes (bandwidthPriority, group-set partial
+    keys, HTTP worker reaping, ratio/idle resume modes), announce
+    probe for seeder/leecher counts, back to scrape-only counts.
+
+ -- Reki <reki@nekolayer.net>  Tue, 29 Dec 2026 00:00:00 +0000
+
 transmission-lt (0.2.1-1) unstable; urgency=medium
 
   * M37: meta registered before add_torrent, wanted-first file
