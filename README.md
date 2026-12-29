@@ -82,6 +82,13 @@ second one reads the same `resume/` and continues without re-checking.
   `webseeds_ex` rates. `eta_idle` is only computed when the sweep
   has seen activity for the torrent; `primary_mime_type` is an
   extension guess.
+- **Tracker seeder/leecher counts** come only from the scrape
+  (stock libtorrent behaviour, as in Deluge): a tracker without a
+  scrape endpoint reports `-1` (`hasScraped` false) — clients show
+  `N/A` / `Н/д` rather than a number. The announce peer list alone
+  carries no seed/leecher split, and mixing connected-peer counts
+  with per-tracker totals would mix different swarms, so no
+  approximation is made.
 - **Performance tuning** for very large libraries (thousands of
   torrents): `trackerStats` payload is still the heaviest field.
 

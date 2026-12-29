@@ -11,7 +11,6 @@
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <random>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -70,49 +69,6 @@ int clamp_to_int(std::int64_t value)
 int clamp_to_int(std::uint32_t value)
 {
     return clamp_to_int(static_cast<std::int64_t>(value));
-}
-
-// Percent-encode raw bytes for a query value (info_hash is binary).
-std::string url_escape(std::string_view bytes)
-{
-    static constexpr char digits[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(bytes.size());
-    for (unsigned char byte : bytes)
-    {
-        if (std::isalnum(byte) || byte == '-' || byte == '_' || byte == '.')
-        {
-            out.push_back(static_cast<char>(byte));
-        }
-        else
-        {
-            out.push_back('%');
-            out.push_back(digits[byte >> 4]);
-            out.push_back(digits[byte & 0x0f]);
-        }
-    }
-    return out;
-}
-
-// A fresh 20-byte peer_id for one announce-counts probe: "-Tlt-" +
-// 15 hex digits of a process counter seeded from random_device.
-// Some trackers (plab.site) only report complete/incomplete on the
-// first announce they see from a peer_id, so reusing one would
-// freeze the counts at the first probe.
-std::string announce_probe_peer_id(std::uint64_t counter)
-{
-    static std::uint64_t const seed = [] {
-        std::random_device rd;
-        return (static_cast<std::uint64_t>(rd()) << 32) | rd();
-    }();
-    static constexpr char digits[] = "0123456789abcdef";
-    std::uint64_t const value = seed ^ (counter * 0x9E3779B97F4A7C15ull);
-    std::string out = "-Tlt-";
-    for (int shift = 56; shift >= 0; shift -= 4)
-    {
-        out.push_back(digits[(value >> shift) & 0x0f]);
-    }
-    return out;
 }
 
 // Default save path (see the decision documented in torrent_store.hpp):
@@ -972,104 +928,9 @@ void TorrentStore::scrape_all_torrents(std::chrono::steady_clock::time_point now
     }
 }
 
-void TorrentStore::announce_counts_sweep(std::chrono::steady_clock::time_point now)
-{
-    Settings settings;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        settings = settings_;
-    }
-    // The first cycle over ~1900 torrents would block the sweep for
-    // minutes if every due tracker was probed at once; the next
-    // sweeps pick up the still-due trackers.
-    constexpr int kMaxProbesPerSweep = 20;
-    int probes = 0;
-    for (auto const& meta : this->metas())
-    {
-        if (probes >= kMaxProbesPerSweep)
-        {
-            break;
-        }
-        auto const found = handle(meta.id);
-        if (!found)
-        {
-            continue;
-        }
-        for (auto const& entry : found->trackers())
-        {
-            std::string const url = entry.url;
-            if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
-            {
-                continue; // UDP trackers carry scrape data already.
-            }
-            std::string peer_id;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                auto const key = std::make_pair(meta.id, url);
-                if (announce_counts_request_.find(key) != announce_counts_request_.end())
-                {
-                    continue; // probed already this session: keep the
-                              // first value (rpc_fields corrects it).
-                }
-                announce_counts_request_[key] = now;
-                peer_id = announce_probe_peer_id(++announce_probe_counter_);
-            }
-            ++probes;
-            // Fetch outside the lock; a failed probe just stays -1.
-            lt::torrent_status const status = found->status();
-            if (!status.info_hashes.v1.is_all_zeros())
-            {
-                std::string probe_url = url;
-                probe_url += url.find('?') == std::string::npos ? '?' : '&';
-                probe_url += "info_hash=" + url_escape(status.info_hashes.v1.to_string());
-                probe_url += "&peer_id=" + peer_id;
-                probe_url += "&port=" + std::to_string(settings.peer_port);
-                probe_url += "&uploaded=" + std::to_string(status.total_upload);
-                probe_url += "&downloaded=" + std::to_string(status.total_download);
-                probe_url += "&left=" + std::to_string(
-                    std::max<std::int64_t>(0, status.total_wanted - status.total_wanted_done));
-                probe_url += "&compact=0";
-                auto const body = fetch_url(probe_url);
-                if (!body)
-                {
-                    continue;
-                }
-                lt::error_code bec;
-                auto const root = lt::bdecode(*body, bec);
-                if (bec || root.type() != lt::bdecode_node::dict_t)
-                {
-                    continue;
-                }
-                std::int64_t const complete = root.dict_find_int_value("complete", -1);
-                std::int64_t const incomplete = root.dict_find_int_value("incomplete", -1);
-                if (complete < 0 && incomplete < 0)
-                {
-                    continue;
-                }
-                std::lock_guard<std::mutex> lock(mutex_);
-                auto& times = tracker_times_[{meta.id, url}];
-                if (complete >= 0)
-                {
-                    times.announce_seeders = complete;
-                }
-                if (incomplete >= 0)
-                {
-                    times.announce_leechers = incomplete;
-                }
-                // Baseline for the rpc_fields correction: how many
-                // seeds/peers were connected when the counts were
-                // measured.
-                times.announce_probe_seeds_connected = status.num_seeds;
-                times.announce_probe_peers_connected = status.num_peers;
-            }
-        }
-    }
-}
-
 void TorrentStore::enforce_limits(std::chrono::steady_clock::time_point now)
 {
     scrape_all_torrents(now);
-    announce_counts_sweep(now);
     Settings settings;
     {
         std::lock_guard<std::mutex> lock(mutex_);

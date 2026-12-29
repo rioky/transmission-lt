@@ -2268,60 +2268,6 @@ int queue_position_helper(int port, std::string const& session_id, int id)
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
 }
 
-// M29: seeder/leecher counts fall back to a probe announce
-// (compact=0) when the tracker has no scrape: the announce reply's
-// complete/incomplete land in TrackerTimes and surface as
-// seeder_count / leecher_count in tracker_stats.
-void test_m29()
-{
-    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m29-cfg";
-    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m29-test";
-    std::error_code ec;
-    std::filesystem::remove_all(config_dir, ec);
-    std::filesystem::remove_all(download_dir, ec);
-    Settings settings = quiet_settings();
-    settings.download_dir = download_dir;
-    settings.scrape_paused_torrents_enabled = false; // keep the one-shot server for the probe
-    Engine engine(settings);
-    TorrentStore store(engine, settings);
-    RpcServer server(engine, store, settings, config_dir);
-    engine.start();
-    server.start();
-    assert(server.running());
-    int const port = server.actual_port();
-    auto const session_id = [&] {
-        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
-        assert(resp.status == 409);
-        return resp.headers.at("x-transmission-session-id");
-    }();
-    auto announce_server = start_blocklist_server(
-        "d8:completei7e10:incompletei3e8:intervali1800ee", false, config_dir);
-    std::string const tracker_url = "http://127.0.0.1:" + std::to_string(announce_server.port) + "/announce";
-    std::string const magnet = "magnet:?xt=urn:btih:" + std::string(40, 'F')
-        + "&dn=M29+AnnounceCounts&tr=http%3A%2F%2F127.0.0.1%3A"
-        + std::to_string(announce_server.port) + "%2Fannounce";
-    auto const args = rpc_call(port, session_id, "torrent-add",
-                               {{"magnet-link", magnet}, {"paused", true}});
-    assert(args["torrent-added"].is_object());
-    int const id = args["torrent-added"]["id"].get<int>();
-    store.enforce_limits();
-    auto const times = store.tracker_times();
-    auto const it = times.find({id, tracker_url});
-    assert(it != times.end());
-    assert(it->second.announce_seeders == 7);
-    assert(it->second.announce_leechers == 3);
-    auto const tracker = get_torrent(port, session_id, id, {"tracker_stats"});
-    assert(tracker["tracker_stats"].is_array());
-    assert(!tracker["tracker_stats"].empty());
-    assert(tracker["tracker_stats"][0]["seeder_count"].get<std::int64_t>() == 7);
-    assert(tracker["tracker_stats"][0]["leecher_count"].get<std::int64_t>() == 3);
-    server.stop();
-    engine.stop();
-    std::filesystem::remove_all(config_dir, ec);
-    std::filesystem::remove_all(download_dir, ec);
-    std::cout << "m29 OK\n";
-}
-
 } // namespace
 
 int main()
@@ -2351,7 +2297,6 @@ int main()
     test_m26();
     test_m27();
     test_m28();
-    test_m29();
 #if defined(_WIN32)
     WSACleanup();
 #endif
