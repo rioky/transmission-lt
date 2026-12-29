@@ -17,7 +17,7 @@ unchanged.
 
 | Surface | Count |
 |---|---|
-| RPC methods | 24 upstream (20 synchronous + 4 async in `rpcimpl.cc`); `transmission-lt` dispatches all 24 plus `blocklist-size` (`torrent-pause` is an alias for `torrent-stop`) |
+| RPC methods | 24 upstream (20 synchronous + 4 async in `rpcimpl.cc`); `transmission-lt` dispatches all 24 (`torrent-pause` is an alias for `torrent-stop`) |
 | `torrent-get` top-level fields | All 81 upstream in code; plus 8 extras: `info_hash` (alias of `hash_string`), `total_uploaded`, `total_downloaded`, and legacy `seeders`, `leechers`, `last_announce_time`, `next_announce_time`, `announce_response` |
 | `torrent-get` nested objects | `peers` 20 distinct (22 spellings, incl. `client`/`flags` aliases), `tracker_stats` 29 (28 upstream + `scrape_last_peer_count`), `trackers` 5, `files` 5, `file_stats` 3, `webseeds_ex` 3, `peers_from` 8 |
 | `session-get` fields | 79 in code: all 62 upstream + 17 extras (settings-only `preallocation`, `proxy-url`, `rpc-*`, `message-level`, `umask`; session-stats-only `active-torrent-count`, `download-speed`, `upload-speed`) |
@@ -127,7 +127,6 @@ means a side map keyed by torrent (persisted in the resume file).
 | `session_close` | No | second | none | own flag → main loop shuts down |
 | `queue_move_top` / `queue_move_up` / `queue_move_down` / `queue_move_bottom` | No | core | `ids` | own download/seed queue order (§2 `queue_position`) |
 | `blocklist_update` | No | core | none → `blocklist_size` (plus hyphenated spelling) | fetch `blocklist_url`, parse into `lt::ip_filter`, apply per handle |
-| `blocklist_size` | No | core | none → `total_size`, `last_updated_time` (all spellings) | extra (not upstream): current rule count and last fetch time, without refetching |
 | `port_test` | Yes | core | `ip_protocol?: ipv4\|ipv6` → `port_is_open`, `ip_protocol?` | DNS A-query from the peer port (ephemeral if held), reply matched by transaction id, 2 s per server; IPv4: 8.8.8.8:53 then 1.1.1.1:53, IPv6: Google/Cloudflare DNS — proves the router forwards the peer port |
 | `free_space` | Yes | core | `path` → `path`, `size_bytes`, `total_size` | `statvfs` on `path` |
 | `group_get` | No | second | `name?` (string or array) → `group` array of 6-field objects | own bandwidth groups |

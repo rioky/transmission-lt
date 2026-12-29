@@ -21,7 +21,7 @@ It is a drop-in replacement at the file level:
 - `resume/*.resume` and `torrents/*.torrent` — written in the upstream
   bencode format, so the two daemons share one config dir.
 - RPC — Transmission 4.x, `rpc-version` 19, legacy and JSON-RPC 2.0
-  dialects, all 24 upstream methods plus `blocklist-size`. Any
+  dialects, all 24 upstream methods. Any
   client that talks to upstream works unchanged (tested with
   `transgui-fyne` and the original transmission-qt/gtk).
 

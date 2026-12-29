@@ -11,7 +11,7 @@
 // Settings / TorrentStore / Engine propagation + persistence, id
 // resolution for torrent-get / torrent-* ("all", "recently-active",
 // a single int / hash string, or an array), and the small methods
-// that need no store state (free-space, port-test, blocklist-size).
+// that need no store state (free-space, port-test).
 // Field-level rendering lives in rpc_fields.hpp
 // (torrent_get_json / session_get_json); torrent data lives in
 // TorrentStore; this class only routes.

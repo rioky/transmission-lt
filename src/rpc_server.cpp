@@ -2206,13 +2206,6 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         return result;
     }
 
-    if (normalized == "blocklist-size")
-    {
-        nlohmann::json result = nlohmann::json::object();
-        put_aliases(result, "total_size", static_cast<std::int64_t>(store_.blocklist_size()));
-        put_aliases(result, "last_updated_time", store_.blocklist_updated());
-        return result;
-    }
     if (normalized == "blocklist-update")
     {
         store_.update_blocklist(settings_);

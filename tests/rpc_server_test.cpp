@@ -2279,7 +2279,7 @@ int queue_position_helper(int port, std::string const& session_id, int id)
 void test_m29()
 {
     // The methods no earlier test named directly: free-space,
-    // port-test, blocklist-size / blocklist-update, torrent-verify,
+    // port-test, blocklist-update, torrent-verify,
     // torrent-pause, torrent-set-location and session-close.
     auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m29-cfg";
     auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m29-test";
@@ -2329,12 +2329,7 @@ void test_m29()
     assert(probe["ip-protocol"] == "ipv4");
     assert(probe["ip_protocol"] == "ipv4");
 
-    // No blocklist configured yet: size 0, both spellings.
-    auto size = rpc_call(port, session_id, "blocklist-size", nlohmann::json::object());
-    assert(size["total-size"] == 0);
-    assert(size["total_size"] == 0);
-    assert(size.contains("last-updated-time"));
-    assert(size.contains("last_updated_time"));
+    // No blocklist configured yet: update reports size 0, both spellings.
     auto updated = rpc_call(port, session_id, "blocklist-update", nlohmann::json::object());
     assert(updated["blocklist-size"] == 0);
     assert(updated["blocklist_size"] == 0);
