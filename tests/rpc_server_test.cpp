@@ -780,6 +780,14 @@ void test_m3()
     assert(stats["current_stats"].contains("seconds_active"));
     assert(stats["cumulative_stats"]["files_added"]
            == stats["current_stats"]["files_added"]);
+    // Legacy (hyphenated) and camelCase spellings alongside snake_case:
+    // older clients read "current-stats", newer ones "current_stats".
+    assert(stats.contains("current-stats"));
+    assert(stats.contains("cumulative-stats"));
+    assert(stats["current-stats"]["filesAdded"] == stats["current_stats"]["files_added"]);
+    assert(stats["current-stats"]["uploadedBytes"] == stats["current_stats"]["uploaded_bytes"]);
+    assert(stats.contains("active-torrent-count"));
+    assert(stats.contains("torrentCount"));
 
     server.stop();
     engine.stop();

@@ -67,6 +67,41 @@ nlohmann::json const* arg_find(nlohmann::json const& args, std::string const& hy
     return nullptr;
 }
 
+// Insert a value under every spelling of a snake_case key
+// (snake_case, hyphenated, camelCase), as session-get / torrent-get
+// do via emit(). Legacy clients read the hyphenated form, current
+// ones the snake_case form; emitting only one spelling leaves the
+// other dialect looking up a missing member.
+void put_aliases(nlohmann::json& out, std::string_view snake, nlohmann::json value)
+{
+    out[std::string(snake)] = value;
+    std::string hyphen;
+    std::string camel;
+    bool capitalise_next = false;
+    for (char ch : snake)
+    {
+        if (ch == '_')
+        {
+            hyphen.push_back('-');
+            capitalise_next = true;
+            continue;
+        }
+        hyphen.push_back(ch);
+        camel.push_back(capitalise_next
+                            ? static_cast<char>(std::toupper(static_cast<unsigned char>(ch)))
+                            : ch);
+        capitalise_next = false;
+    }
+    if (hyphen != snake)
+    {
+        out[hyphen] = value;
+    }
+    if (!camel.empty() && camel != snake && camel != hyphen)
+    {
+        out[camel] = value;
+    }
+}
+
 bool get_bool_arg(nlohmann::json const& args, std::string const& key, bool fallback)
 {
     if (auto const* value = arg_find(args, key); value != nullptr && value->is_boolean())
@@ -2208,32 +2243,37 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         // since session start, so they serve as current_stats.
         // cumulative_stats adds the persisted base folded in at the
         // previous save_stats() (stats.json in the resume dir).
-        nlohmann::json const current_stats = {
-            {"uploaded_bytes", status.total_upload},
-            {"downloaded_bytes", status.total_download},
-            {"files_added", store_.files_added()},
-            {"seconds_active", store_.seconds_active()},
-            {"session_count", 1},
+        auto const make_stats = [&](std::int64_t uploaded, std::int64_t downloaded,
+                                    std::int64_t files_added, std::int64_t seconds_active,
+                                    std::int64_t session_count)
+        {
+            nlohmann::json stats = nlohmann::json::object();
+            put_aliases(stats, "uploaded_bytes", uploaded);
+            put_aliases(stats, "downloaded_bytes", downloaded);
+            put_aliases(stats, "files_added", files_added);
+            put_aliases(stats, "seconds_active", seconds_active);
+            put_aliases(stats, "session_count", session_count);
+            return stats;
         };
+        nlohmann::json const current_stats = make_stats(
+            status.total_upload, status.total_download, store_.files_added(),
+            store_.seconds_active(), 1);
         auto const base = store_.stats_base();
-        nlohmann::json const cumulative_stats = {
-            {"uploaded_bytes", base.uploaded_bytes
-                                + static_cast<std::int64_t>(status.total_upload)},
-            {"downloaded_bytes", base.downloaded_bytes
-                                 + static_cast<std::int64_t>(status.total_download)},
-            {"files_added", base.files_added + store_.files_added()},
-            {"seconds_active", base.seconds_active + store_.seconds_active()},
-            {"session_count", base.session_count + 1},
-        };
-        return nlohmann::json{
-            {"active_torrent_count", active},
-            {"paused_torrent_count", paused_count},
-            {"torrent_count", static_cast<std::int64_t>(store_.metas().size())},
-            {"download_speed", status.download_rate},
-            {"upload_speed", status.upload_rate},
-            {"current_stats", current_stats},
-            {"cumulative_stats", cumulative_stats},
-        };
+        nlohmann::json const cumulative_stats = make_stats(
+            base.uploaded_bytes + static_cast<std::int64_t>(status.total_upload),
+            base.downloaded_bytes + static_cast<std::int64_t>(status.total_download),
+            base.files_added + store_.files_added(),
+            base.seconds_active + store_.seconds_active(),
+            base.session_count + 1);
+        nlohmann::json result = nlohmann::json::object();
+        put_aliases(result, "active_torrent_count", active);
+        put_aliases(result, "paused_torrent_count", paused_count);
+        put_aliases(result, "torrent_count", static_cast<std::int64_t>(store_.metas().size()));
+        put_aliases(result, "download_speed", status.download_rate);
+        put_aliases(result, "upload_speed", status.upload_rate);
+        put_aliases(result, "current_stats", current_stats);
+        put_aliases(result, "cumulative_stats", cumulative_stats);
+        return result;
     }
 
     if (normalized == "group-get")
