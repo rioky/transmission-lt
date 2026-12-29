@@ -383,9 +383,11 @@ private:
     void record_edit(int id);
     void load_groups();
     void save_groups();
-    // Applies the named group's limits to one torrent's handle,
-    // unless the torrent is in a group it does not honour.
-    void apply_group_limits(int id);
+    // Applies the effective limits to one torrent's handle:
+    // enabled individual limit, then enabled group limit, else
+    // unlimited (session limits apply on top). Called from every
+    // limit / group mutation so the handle never goes stale.
+    void apply_effective_limits(int id);
     // True when the alt-speed schedule covers the current local
     // time/day (see refresh_alt_speed).
     bool alt_schedule_active(Settings const& settings, std::time_t now) const;

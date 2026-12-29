@@ -608,12 +608,13 @@ nlohmann::json torrent_get_json(
         percent_complete = 1.0;
     }
 
-    // upload_limit() / download_limit() return B/s, -1 when
-    // unlimited. Query each at most once, only when a limit field
-    // for that direction is wanted; KiB values truncate raw / 1024
-    // and encode unlimited as 0.
+    // upload_limit() / download_limit() return B/s: 0 (or -1 when
+    // no per-torrent class exists yet) when unlimited. Query each
+    // at most once, only when a limit field for that direction is
+    // wanted; KiB values truncate raw / 1024 and encode unlimited
+    // as 0.
     // Own state wins when torrent-set stored a limit; otherwise fall
-    // back to the handle (B/s -> KiB/s truncated, -1 = 0 unlimited).
+    // back to the handle (B/s -> KiB/s truncated, <= 0 = 0 unlimited).
     std::int64_t upload_limit_kib = meta.has_upload_limit
         ? static_cast<std::int64_t>(meta.upload_limit < 0 ? 0 : meta.upload_limit)
         : std::int64_t{0};
@@ -625,8 +626,8 @@ nlohmann::json torrent_get_json(
         try
         {
             int const raw = handle.upload_limit();
-            upload_limit_kib = raw < 0 ? std::int64_t{0} : static_cast<std::int64_t>(raw / 1024);
-            upload_limited = raw != -1;
+            upload_limit_kib = raw > 0 ? static_cast<std::int64_t>(raw / 1024) : std::int64_t{0};
+            upload_limited = raw > 0;
         }
         catch (...)
         {
@@ -643,8 +644,8 @@ nlohmann::json torrent_get_json(
         try
         {
             int const raw = handle.download_limit();
-            download_limit_kib = raw < 0 ? std::int64_t{0} : static_cast<std::int64_t>(raw / 1024);
-            download_limited = raw != -1;
+            download_limit_kib = raw > 0 ? static_cast<std::int64_t>(raw / 1024) : std::int64_t{0};
+            download_limited = raw > 0;
         }
         catch (...)
         {

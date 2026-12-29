@@ -1890,85 +1890,67 @@ void TorrentStore::set_upload_slots(int id, int slots)
 void TorrentStore::set_download_limit(int id, int kibs, bool enabled)
 {
     record_edit(id);
-    if (auto const found = handle(id))
     {
-        found->set_download_limit(kibs_to_bps(kibs, enabled));
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto const it = metas_.find(id); it != metas_.end())
+        {
+            it->second.download_limit = kibs < 0 ? -1 : kibs;
+            it->second.download_limited = enabled && kibs >= 0;
+            it->second.has_download_limit = true;
+        }
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto const it = metas_.find(id); it != metas_.end())
-    {
-        it->second.download_limit = kibs < 0 ? -1 : kibs;
-        it->second.download_limited = enabled && kibs >= 0;
-        it->second.has_download_limit = true;
-    }
+    apply_effective_limits(id);
 }
 
 void TorrentStore::set_download_limited(int id, bool enabled)
 {
     record_edit(id);
-    int stored = -1;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (auto const it = metas_.find(id); it != metas_.end() && it->second.has_download_limit)
+        if (auto const it = metas_.find(id); it != metas_.end())
         {
-            stored = it->second.download_limit;
+            int const stored = it->second.has_download_limit ? it->second.download_limit : -1;
+            it->second.download_limited = enabled && stored >= 0;
+            if (stored >= 0)
+            {
+                it->second.has_download_limit = true;
+            }
         }
     }
-    if (auto const found = handle(id))
-    {
-        found->set_download_limit(kibs_to_bps(stored, enabled));
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto const it = metas_.find(id); it != metas_.end())
-    {
-        it->second.download_limited = enabled && stored >= 0;
-        if (stored >= 0)
-        {
-            it->second.has_download_limit = true;
-        }
-    }
+    apply_effective_limits(id);
 }
 
 void TorrentStore::set_upload_limit(int id, int kibs, bool enabled)
 {
     record_edit(id);
-    if (auto const found = handle(id))
     {
-        found->set_upload_limit(kibs_to_bps(kibs, enabled));
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto const it = metas_.find(id); it != metas_.end())
+        {
+            it->second.upload_limit = kibs < 0 ? -1 : kibs;
+            it->second.upload_limited = enabled && kibs >= 0;
+            it->second.has_upload_limit = true;
+        }
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto const it = metas_.find(id); it != metas_.end())
-    {
-        it->second.upload_limit = kibs < 0 ? -1 : kibs;
-        it->second.upload_limited = enabled && kibs >= 0;
-        it->second.has_upload_limit = true;
-    }
+    apply_effective_limits(id);
 }
 
 void TorrentStore::set_upload_limited(int id, bool enabled)
 {
     record_edit(id);
-    int stored = -1;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (auto const it = metas_.find(id); it != metas_.end() && it->second.has_upload_limit)
+        if (auto const it = metas_.find(id); it != metas_.end())
         {
-            stored = it->second.upload_limit;
+            int const stored = it->second.has_upload_limit ? it->second.upload_limit : -1;
+            it->second.upload_limited = enabled && stored >= 0;
+            if (stored >= 0)
+            {
+                it->second.has_upload_limit = true;
+            }
         }
     }
-    if (auto const found = handle(id))
-    {
-        found->set_upload_limit(kibs_to_bps(stored, enabled));
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto const it = metas_.find(id); it != metas_.end())
-    {
-        it->second.upload_limited = enabled && stored >= 0;
-        if (stored >= 0)
-        {
-            it->second.has_upload_limit = true;
-        }
-    }
+    apply_effective_limits(id);
 }
 
 void TorrentStore::set_labels(int id, std::vector<std::string> const& labels)
@@ -2052,7 +2034,7 @@ void TorrentStore::set_group(int id, std::string const& group)
             it->second.group = group;
         }
     }
-    apply_group_limits(id);
+    apply_effective_limits(id);
 }
 
 void TorrentStore::set_sequential_download(int id, bool enabled)
@@ -2712,32 +2694,55 @@ void TorrentStore::save_groups()
     }
 }
 
-void TorrentStore::apply_group_limits(int id)
+// Effective per-torrent limits, applied to the handle: an enabled
+// individual limit wins, then the group's enabled limit, else
+// unlimited (session limits still apply on top via the session
+// throttler). honors_session_limits is not approximated: libtorrent
+// always intersects the per-torrent throttle with the session one.
+void TorrentStore::apply_effective_limits(int id)
 {
-    BandwidthGroup group;
+    int download_kib = -1;
+    int upload_kib = -1;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto const it = metas_.find(id);
-        if (it == metas_.end() || it->second.group.empty()
-            || !it->second.honors_session_limits)
+        if (it != metas_.end())
         {
-            return;
+            if (it->second.has_download_limit && it->second.download_limited
+                && it->second.download_limit >= 0)
+            {
+                download_kib = it->second.download_limit;
+            }
+            if (it->second.has_upload_limit && it->second.upload_limited
+                && it->second.upload_limit >= 0)
+            {
+                upload_kib = it->second.upload_limit;
+            }
+            if (download_kib < 0 || upload_kib < 0)
+            {
+                auto const found = it->second.group.empty()
+                    ? groups_.end()
+                    : groups_.find(it->second.group);
+                if (found != groups_.end())
+                {
+                    if (download_kib < 0 && found->second.speed_limit_down_enabled
+                        && found->second.speed_limit_down >= 0)
+                    {
+                        download_kib = found->second.speed_limit_down;
+                    }
+                    if (upload_kib < 0 && found->second.speed_limit_up_enabled
+                        && found->second.speed_limit_up >= 0)
+                    {
+                        upload_kib = found->second.speed_limit_up;
+                    }
+                }
+            }
         }
-        auto const found = groups_.find(it->second.group);
-        if (found == groups_.end())
-        {
-            return;
-        }
-        group = found->second;
     }
     if (auto const found = handle(id))
     {
-        found->set_download_limit(group.speed_limit_down_enabled && group.speed_limit_down >= 0
-                                      ? kibs_to_bps(group.speed_limit_down, true)
-                                      : -1);
-        found->set_upload_limit(group.speed_limit_up_enabled && group.speed_limit_up >= 0
-                                    ? kibs_to_bps(group.speed_limit_up, true)
-                                    : -1);
+        found->set_download_limit(download_kib >= 0 ? kibs_to_bps(download_kib, true) : -1);
+        found->set_upload_limit(upload_kib >= 0 ? kibs_to_bps(upload_kib, true) : -1);
     }
 }
 
@@ -2756,7 +2761,7 @@ void TorrentStore::group_set(BandwidthGroup const& group)
     {
         if (meta.group == group.name)
         {
-            apply_group_limits(meta.id);
+            apply_effective_limits(meta.id);
         }
     }
 }
