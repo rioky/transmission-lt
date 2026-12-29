@@ -2276,6 +2276,116 @@ int queue_position_helper(int port, std::string const& session_id, int id)
     return get_torrent(port, session_id, id, {"queue_position"})["queue_position"].get<int>();
 }
 
+void test_m29()
+{
+    // The methods no earlier test named directly: free-space,
+    // port-test, blocklist-size / blocklist-update, torrent-verify,
+    // torrent-pause, torrent-set-location and session-close.
+    auto const config_dir = std::filesystem::temp_directory_path() / "transmission-lt-m29-cfg";
+    auto const download_dir = std::filesystem::temp_directory_path() / "transmission-lt-m29-test";
+    auto const relocated_dir = std::filesystem::temp_directory_path() / "transmission-lt-m29-relocated";
+    std::error_code ec;
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::filesystem::remove_all(relocated_dir, ec);
+    std::filesystem::create_directories(download_dir);
+    std::filesystem::create_directories(relocated_dir);
+    Settings settings = quiet_settings();
+    settings.download_dir = download_dir;
+    Engine engine(settings);
+    TorrentStore store(engine, settings);
+    RpcServer server(engine, store, settings, config_dir);
+    engine.start();
+    server.start();
+    assert(server.running());
+    int const port = server.actual_port();
+    assert(port > 0);
+    auto const session_id = [&] {
+        auto resp = http_post(port, "", {{"method", "session-get"}, {"arguments", nlohmann::json::object()}});
+        assert(resp.status == 409);
+        return resp.headers.at("x-transmission-session-id");
+    }();
+
+    // free-space: real directory reports capacity; missing one -1/-1.
+    // Every key in all three spellings.
+    auto space = rpc_call(port, session_id, "free-space",
+                          {{"path", download_dir.string()}});
+    assert(space["path"] == download_dir.string());
+    assert(space["size-bytes"].get<std::int64_t>() > 0);
+    assert(space["total-size"].get<std::int64_t>() > 0);
+    assert(space["size_bytes"] == space["size-bytes"]);
+    assert(space["total_size"] == space["total-size"]);
+    assert(space["totalSize"] == space["total-size"]);
+    auto missing = rpc_call(port, session_id, "free-space",
+                            {{"path", (download_dir / "does-not-exist").string()}});
+    assert(missing["size-bytes"] == -1);
+    assert(missing["total-size"] == -1);
+
+    // port-test echoes a valid ip-protocol and reports a bool; the
+    // value itself depends on NAT, so only its type is asserted.
+    auto probe = rpc_call(port, session_id, "port-test", {{"ip-protocol", "ipv4"}});
+    assert(probe["port-is-open"].is_boolean());
+    assert(probe["port_is_open"] == probe["port-is-open"]);
+    assert(probe["ip-protocol"] == "ipv4");
+    assert(probe["ip_protocol"] == "ipv4");
+
+    // No blocklist configured yet: size 0, both spellings.
+    auto size = rpc_call(port, session_id, "blocklist-size", nlohmann::json::object());
+    assert(size["total-size"] == 0);
+    assert(size["total_size"] == 0);
+    assert(size.contains("last-updated-time"));
+    assert(size.contains("last_updated_time"));
+    auto updated = rpc_call(port, session_id, "blocklist-update", nlohmann::json::object());
+    assert(updated["blocklist-size"] == 0);
+    assert(updated["blocklist_size"] == 0);
+
+    // torrent-verify on a paused magnet: succeeds, stays paused.
+    int const verified = add_magnet_paused(
+        port, session_id, "9999999999999999999999999999999999999999", "M29+Verify");
+    rpc_call(port, session_id, "torrent-verify",
+             {{"ids", nlohmann::json::array({verified})}});
+    assert(get_torrent(port, session_id, verified, {"status"})["status"] == 0);
+
+    // torrent-pause is the legacy alias of torrent-stop: an unpaused
+    // magnet is active (downloading_metadata), then paused again.
+    auto const added = rpc_call(port, session_id, "torrent-add",
+                                {{"magnet-link",
+                                  "magnet:?xt=urn:btih:8888888888888888888888888888888888888888"
+                                  "&dn=M29+Pause&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce"},
+                                 {"paused", false}});
+    assert(added["torrent-added"].is_object());
+    int const paused_id = added["torrent-added"]["id"].get<int>();
+    assert(get_torrent(port, session_id, paused_id, {"status"})["status"] == 4);
+    rpc_call(port, session_id, "torrent-pause",
+             {{"ids", nlohmann::json::array({paused_id})}});
+    assert(get_torrent(port, session_id, paused_id, {"status"})["status"] == 0);
+
+    // torrent-set-location moves the meta to the new directory.
+    int const relocated = add_magnet_paused(
+        port, session_id, "7777777777777777777777777777777777777777", "M29+Relocate");
+    rpc_call(port, session_id, "torrent-set-location",
+             {{"ids", nlohmann::json::array({relocated})},
+              {"location", relocated_dir.string()}});
+    assert(get_torrent(port, session_id, relocated, {"download_dir"})["download_dir"]
+           == relocated_dir.string());
+
+    // Unknown method: success with empty arguments, as upstream.
+    assert(rpc_call(port, session_id, "no-such-method", nlohmann::json::object()).empty());
+
+    // session-close fires the callback main() wires to the stop flag.
+    bool close_fired = false;
+    server.set_on_close([&] { close_fired = true; });
+    rpc_call(port, session_id, "session-close", nlohmann::json::object());
+    assert(close_fired);
+
+    server.stop();
+    engine.stop();
+    std::filesystem::remove_all(config_dir, ec);
+    std::filesystem::remove_all(download_dir, ec);
+    std::filesystem::remove_all(relocated_dir, ec);
+    std::cout << "m29 OK\n";
+}
+
 } // namespace
 
 int main()
@@ -2305,6 +2415,7 @@ int main()
     test_m26();
     test_m27();
     test_m28();
+    test_m29();
 #if defined(_WIN32)
     WSACleanup();
 #endif

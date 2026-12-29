@@ -2178,11 +2178,11 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
             available = static_cast<std::int64_t>(info.available);
             total = static_cast<std::int64_t>(info.capacity);
         }
-        return nlohmann::json{
-            {"path", path.string()},
-            {"size-bytes", available},
-            {"total-size", total},
-        };
+        nlohmann::json result = nlohmann::json::object();
+        result["path"] = path.string();
+        put_aliases(result, "size_bytes", available);
+        put_aliases(result, "total_size", total);
+        return result;
     }
 
     if (normalized == "port-test")
@@ -2196,20 +2196,22 @@ nlohmann::json RpcServer::call_method(std::string const& method, nlohmann::json 
         // engine_.peer_port() is the port actually picked when
         // peer-port-random-on-start is on; settings_ may still hold
         // the pre-pick value.
-        nlohmann::json result{{"port-is-open", test_port(engine_.peer_port(), ipv6)}};
+        nlohmann::json result = nlohmann::json::object();
+        put_aliases(result, "port_is_open", test_port(engine_.peer_port(), ipv6));
         if (normalized_protocol == "ipv4" || normalized_protocol == "ipv6")
         {
             result["ip-protocol"] = normalized_protocol;
+            result["ip_protocol"] = normalized_protocol;
         }
         return result;
     }
 
     if (normalized == "blocklist-size")
     {
-        return nlohmann::json{
-            {"total-size", static_cast<std::int64_t>(store_.blocklist_size())},
-            {"last-updated-time", store_.blocklist_updated()},
-        };
+        nlohmann::json result = nlohmann::json::object();
+        put_aliases(result, "total_size", static_cast<std::int64_t>(store_.blocklist_size()));
+        put_aliases(result, "last_updated_time", store_.blocklist_updated());
+        return result;
     }
     if (normalized == "blocklist-update")
     {
