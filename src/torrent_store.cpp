@@ -588,6 +588,7 @@ TorrentStore::~TorrentStore()
 
 void TorrentStore::sweep_loop()
 {
+    int sweeps = 0;
     while (sweep_running_.load())
     {
         // Short sleeps so destruction is prompt; enforce once per 15 s.
@@ -601,6 +602,13 @@ void TorrentStore::sweep_loop()
             {
                 enforce_limits();
                 refresh_alt_speed();
+                // Upstream's save timer: resume (and stats) every
+                // 360 s, so a crash loses at most six minutes of
+                // progress instead of everything since startup.
+                if (++sweeps % 24 == 0)
+                {
+                    save_resume_all();
+                }
             }
             catch (...)
             {
@@ -3492,7 +3500,10 @@ void TorrentStore::save_resume_all()
     pending_resumes_.store(static_cast<int>(handles.size()));
     for (auto const& h : handles)
     {
-        h.save_resume_data();
+        // only_if_modified skips torrents unchanged since the last
+        // save (progress / state / counters / config), so the
+        // periodic sweep pass is cheap for idle libraries.
+        h.save_resume_data(lt::torrent_handle::only_if_modified);
     }
     // Bounded wait for the alerts (Engine alert thread writes files).
     for (int i = 0; i < 100 && pending_resumes_.load() > 0; ++i)
