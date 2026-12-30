@@ -1679,19 +1679,17 @@ void TorrentStore::clear_partial_files(libtorrent::torrent_handle const& handle)
         auto const& files = info->files();
         std::vector<std::int64_t> progress;
         handle.file_progress(progress);
+        // A seeding/finished torrent has every file by definition;
+        // file_progress() may still be empty (picker dropped once
+        // seeding), so do not let a short/empty vector skip them.
+        lt::torrent_status const st = handle.status();
+        bool const all_complete = st.is_seeding || st.is_finished;
+        int part_seen = 0;
+        int renames_issued = 0;
         for (int i = 0; i < files.num_files(); ++i)
         {
             auto const index = lt::file_index_t(i);
-            if (files.pad_file_at(index)
-                || static_cast<std::size_t>(i) >= progress.size())
-            {
-                continue;
-            }
-            // Only files at 100% lose ".part": an incomplete file
-            // resumed after a pause keeps its partial name until the
-            // file completes (file_completed_alert strips it then).
-            std::int64_t const size = files.file_size(index);
-            if (size <= 0 || progress[static_cast<std::size_t>(i)] < size)
+            if (files.pad_file_at(index))
             {
                 continue;
             }
@@ -1700,13 +1698,40 @@ void TorrentStore::clear_partial_files(libtorrent::torrent_handle const& handle)
             {
                 continue;
             }
+            ++part_seen;
+            // Only files at 100% lose ".part": an incomplete file
+            // resumed after a pause keeps its partial name until the
+            // file completes (file_completed_alert strips it then).
+            if (!all_complete)
+            {
+                if (static_cast<std::size_t>(i) >= progress.size())
+                {
+                    continue;
+                }
+                std::int64_t const size = files.file_size(index);
+                if (size <= 0 || progress[static_cast<std::size_t>(i)] < size)
+                {
+                    continue;
+                }
+            }
             try
             {
                 handle.rename_file(index, path.substr(0, path.size() - 5));
+                ++renames_issued;
             }
             catch (...)
             {
             }
+        }
+        if (part_seen > 0)
+        {
+            std::cerr << "clear_partial_files: " << handle.name()
+                      << " part_seen=" << part_seen
+                      << " renames_issued=" << renames_issued
+                      << " is_seeding=" << st.is_seeding
+                      << " is_finished=" << st.is_finished
+                      << " progress_size=" << progress.size()
+                      << " state=" << static_cast<int>(st.state) << '\n';
         }
     }
     catch (...)
@@ -3417,6 +3442,14 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         // one) without waiting for the next start/pause cycle.
         // clear_partial_file() guards on rename_partial_files.
         clear_partial_file(a->handle, a->index);
+    }
+    else if (auto const* a = lt::alert_cast<lt::torrent_checked_alert>(alert))
+    {
+        // The file check just finished (resume-data or full): the
+        // state_changed_alert for the same transition may be
+        // processed before the check has updated progress, so
+        // strip .part here too, once file_progress() is final.
+        clear_partial_files(a->handle);
     }
     else if (auto const* a = lt::alert_cast<lt::state_changed_alert>(alert))
     {
