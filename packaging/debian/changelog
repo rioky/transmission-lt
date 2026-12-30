@@ -1,3 +1,11 @@
+transmission-lt (0.2.4-1) unstable; urgency=medium
+
+  * Queue-waiting torrents stay queued across restarts; orphan
+    .part twins removed when the plain file is complete; periodic
+    resume save every 360 s; version reported as "lt 0.2.4".
+
+ -- Reki <reki@nekolayer.net>  Wed, 30 Dec 2026 00:00:00 +0000
+
 transmission-lt (0.2.3-1) unstable; urgency=medium
 
   * session-stats / free-space / port-test / blocklist-size key

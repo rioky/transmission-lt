@@ -1329,7 +1329,7 @@ nlohmann::json session_get_json(
     // B/s rates). umask is returned as the stored integer (decimal
     // rendering of the usual octal value, as in settings.json).
     std::vector<Entry> entries;
-    entries.push_back({"version", std::string{"lt 0.2.3"}, {}});
+    entries.push_back({"version", std::string{"lt 0.2.4"}, {}});
     entries.push_back({"rpc-version", 19, {}});
     entries.push_back({"rpc-version-minimum", 14,
                        {"minimum-rpc-version", "min-rpc-version"}});

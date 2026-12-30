@@ -4,7 +4,7 @@
 # present, otherwise libtorrent falls back to its internal SHA1.
 # Bump Version (and Release) on each release; see packaging/README.md.
 Name:           transmission-lt
-Version:        0.2.3
+Version:        0.2.4
 Release:        1%{?dist}
 Summary:        Transmission-compatible RPC daemon on libtorrent-rasterbar
 
@@ -44,6 +44,11 @@ install -Dm644 packaging/arch/transmission-lt.service \
 %doc README.md
 
 %changelog
+* Wed Dec 30 2026 Reki <reki@nekolayer.net> - 0.2.4-1
+- Queue-waiting torrents stay queued across restarts; orphan
+  .part twins removed when the plain file is complete; periodic
+  resume save every 360 s; version reported as "lt 0.2.4".
+
 * Tue Dec 29 2026 Reki <reki@nekolayer.net> - 0.2.3-1
 - session-stats / free-space / port-test / blocklist-size key
   spellings in all dialects; RPC method coverage audit (test_m29);
