@@ -1686,6 +1686,7 @@ void TorrentStore::clear_partial_files(libtorrent::torrent_handle const& handle)
         bool const all_complete = st.is_seeding || st.is_finished;
         int part_seen = 0;
         int renames_issued = 0;
+        int orphans_removed = 0;
         for (int i = 0; i < files.num_files(); ++i)
         {
             auto const index = lt::file_index_t(i);
@@ -1694,64 +1695,68 @@ void TorrentStore::clear_partial_files(libtorrent::torrent_handle const& handle)
                 continue;
             }
             std::string const path = files.file_path(index, "");
-            if (path.empty() || !ends_with_part(path))
+            if (path.empty())
             {
                 continue;
             }
-            ++part_seen;
             // Only files at 100% lose ".part": an incomplete file
             // resumed after a pause keeps its partial name until the
             // file completes (file_completed_alert strips it then).
-            if (!all_complete)
+            bool complete = all_complete;
+            if (!complete)
             {
                 if (static_cast<std::size_t>(i) >= progress.size())
                 {
                     continue;
                 }
                 std::int64_t const size = files.file_size(index);
-                if (size <= 0 || progress[static_cast<std::size_t>(i)] < size)
+                complete = size > 0 && progress[static_cast<std::size_t>(i)] >= size;
+            }
+            if (ends_with_part(path))
+            {
+                ++part_seen;
+                if (!complete)
                 {
                     continue;
                 }
+                try
+                {
+                    handle.rename_file(index, path.substr(0, path.size() - 5));
+                    ++renames_issued;
+                }
+                catch (...)
+                {
+                }
             }
-            try
+            else if (complete && !st.save_path.empty())
             {
-                handle.rename_file(index, path.substr(0, path.size() - 5));
-                ++renames_issued;
-            }
-            catch (...)
-            {
+                // Orphan from an earlier pause: the file was
+                // renamed .part, then restored under its plain
+                // name and re-downloaded, leaving both copies on
+                // disk. The plain file is the live one; drop the
+                // stale .part twin (same size, older mtime).
+                std::error_code rec;
+                std::filesystem::path const plain(
+                    std::filesystem::path(st.save_path) / path);
+                if (std::filesystem::is_regular_file(plain, rec))
+                {
+                    std::filesystem::path const twin(plain.string() + ".part");
+                    if (std::filesystem::remove(twin, rec) && !rec)
+                    {
+                        ++orphans_removed;
+                    }
+                }
             }
         }
-        if (part_seen > 0)
+        if (part_seen > 0 || orphans_removed > 0)
         {
             std::cerr << "clear_partial_files: " << handle.name()
                       << " part_seen=" << part_seen
                       << " renames_issued=" << renames_issued
+                      << " orphans_removed=" << orphans_removed
                       << " is_seeding=" << st.is_seeding
                       << " is_finished=" << st.is_finished
-                      << " progress_size=" << progress.size()
                       << " state=" << static_cast<int>(st.state) << '\n';
-        }
-        else
-        {
-            // First few calls with no .part at all: confirm the
-            // handle actually carries renamed paths at this point.
-            static int probe_calls = 0;
-            if (++probe_calls <= 3)
-            {
-                std::string sample;
-                if (files.num_files() > 0)
-                {
-                    sample = files.file_path(lt::file_index_t(0), "");
-                }
-                std::cerr << "clear_partial_files (no .part): " << handle.name()
-                          << " sample_path=" << sample
-                          << " is_seeding=" << st.is_seeding
-                          << " is_finished=" << st.is_finished
-                          << " progress_size=" << progress.size()
-                          << " state=" << static_cast<int>(st.state) << '\n';
-            }
         }
     }
     catch (...)
