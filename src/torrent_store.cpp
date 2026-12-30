@@ -3422,13 +3422,15 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
     {
         if ((a->prev_state == lt::torrent_status::checking_files
              || a->prev_state == lt::torrent_status::checking_resume_data)
-            && (a->state == lt::torrent_status::seeding
-                || a->state == lt::torrent_status::downloading))
+            && a->state != lt::torrent_status::checking_files
+            && a->state != lt::torrent_status::checking_resume_data)
         {
             // The file check just finished, so file_progress() is
             // authoritative again: strip .part from files that
             // turned out complete (mark_partial_files may have
             // renamed them while the check was still pending).
+            // Paused torrents land in `paused`, not seeding, so
+            // any exit from the checking states counts here.
             clear_partial_files(a->handle);
         }
         if (a->state == lt::torrent_status::seeding
