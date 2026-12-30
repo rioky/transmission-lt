@@ -1733,6 +1733,26 @@ void TorrentStore::clear_partial_files(libtorrent::torrent_handle const& handle)
                       << " progress_size=" << progress.size()
                       << " state=" << static_cast<int>(st.state) << '\n';
         }
+        else
+        {
+            // First few calls with no .part at all: confirm the
+            // handle actually carries renamed paths at this point.
+            static int probe_calls = 0;
+            if (++probe_calls <= 3)
+            {
+                std::string sample;
+                if (files.num_files() > 0)
+                {
+                    sample = files.file_path(lt::file_index_t(0), "");
+                }
+                std::cerr << "clear_partial_files (no .part): " << handle.name()
+                          << " sample_path=" << sample
+                          << " is_seeding=" << st.is_seeding
+                          << " is_finished=" << st.is_finished
+                          << " progress_size=" << progress.size()
+                          << " state=" << static_cast<int>(st.state) << '\n';
+            }
+        }
     }
     catch (...)
     {
@@ -3736,6 +3756,14 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 }
             }
         }
+    }
+    if (!params.renamed_files.empty())
+    {
+        std::cerr << "restore probe: "
+                  << (root.dict_find_string("name")
+                          ? root.dict_find_string("name").string_value().to_string()
+                          : std::string{"?"})
+                  << " renamed_files=" << params.renamed_files.size() << '\n';
     }
     // Totals / times and direct handle limits, in native units.
     params.total_uploaded = root.dict_find_int_value("uploaded", 0);
