@@ -10,6 +10,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -3535,6 +3536,21 @@ void TorrentStore::write_torrents_json(std::vector<TorrentMeta> const& snapshot)
     {
         return;
     }
+    // Queue membership by id, so a paused torrent that is only
+    // waiting for a queue slot (not user-paused) can be re-queued
+    // on restore: its resume alone says paused=1 either way.
+    std::map<int, std::string> queue_by_id;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (int id : download_queue_)
+        {
+            queue_by_id[id] = "download";
+        }
+        for (int id : seed_queue_)
+        {
+            queue_by_id[id] = "seed";
+        }
+    }
     nlohmann::json arr = nlohmann::json::array();
     for (auto const& m : snapshot)
     {
@@ -3546,6 +3562,10 @@ void TorrentStore::write_torrents_json(std::vector<TorrentMeta> const& snapshot)
         j["hash"] = hash_hex_upper(m.info_hash);
         j["name"] = m.name;
         j["download_dir"] = m.download_dir.string();
+        j["queue"] = [&] {
+            auto const it = queue_by_id.find(m.id);
+            return it == queue_by_id.end() ? std::string{} : it->second;
+        }();
         j["paused"] = [&] {
             auto const h = handle(m.id);
             return h && bool(h->status().flags & lt::torrent_flags::paused);
@@ -4165,6 +4185,44 @@ void TorrentStore::restore_resume()
                 {
                     process_resume_file(entry.path());
                 }
+            }
+        }
+    }
+    // Re-queue torrents the sidecar recorded as queued but which
+    // came back paused: start_one() only enqueued the resumed
+    // ones, so queue-waiting torrents (paused by the queue, not
+    // by the user) would otherwise lose their slot and show as
+    // stopped. refresh_queue_activation() below resumes the
+    // first `limit` and pauses the rest again.
+    if (saved.is_array())
+    {
+        for (auto const& m : metas())
+        {
+            if (!m.has_info_hash)
+            {
+                continue;
+            }
+            std::string queue;
+            for (auto const& j : saved)
+            {
+                if (j.is_object()
+                    && j.value("hash", std::string{}) == hash_hex_upper(m.info_hash))
+                {
+                    queue = j.value("queue", std::string{});
+                    break;
+                }
+            }
+            if (queue != "seed" && queue != "download")
+            {
+                continue;
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            bool const already = std::find(download_queue_.begin(), download_queue_.end(), m.id)
+                    != download_queue_.end()
+                || std::find(seed_queue_.begin(), seed_queue_.end(), m.id) != seed_queue_.end();
+            if (!already)
+            {
+                enqueue_locked(m.id, queue == "seed");
             }
         }
     }
