@@ -3024,6 +3024,17 @@ void TorrentStore::write_transmission_resume(lt::save_resume_data_alert const& r
     {
         files.push_back(info->files().file_path(lt::file_index_t(i), ""));
     }
+    // Renames (e.g. the .part suffix) live in renamed_files, not in
+    // the base file list: without them a restore would look for
+    // plain names while the disk holds .part ones.
+    for (auto const& [index, renamed] : params.renamed_files)
+    {
+        if (index >= lt::file_index_t(0) && index < lt::file_index_t(num_files)
+            && !renamed.empty())
+        {
+            files[static_cast<std::size_t>(index)] = renamed;
+        }
+    }
     std::vector<std::int64_t> dnd(static_cast<std::size_t>(num_files), 0);
     std::vector<std::int64_t> priority(static_cast<std::size_t>(num_files), 0);
     for (int i = 0; i < num_files; ++i)
@@ -3637,6 +3648,59 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             }
         }
         params.file_priorities = std::move(priorities);
+    }
+    // Renamed files (e.g. .part suffixes left by a pause): the
+    // resume `files` list holds the on-disk names, so apply any
+    // difference from the .torrent layout or the restore would
+    // look for plain names and report 0% until a full recheck.
+    if (auto const saved_files = root.dict_find_list("files");
+        saved_files && saved_files.list_size() == ti.num_files())
+    {
+        for (int i = 0; i < ti.num_files(); ++i)
+        {
+            auto const saved = saved_files.list_string_value_at(i);
+            if (!saved.empty()
+                && std::string(saved) != ti.files().file_path(lt::file_index_t(i), ""))
+            {
+                params.renamed_files[lt::file_index_t(i)] = std::string(saved);
+            }
+        }
+    }
+    // Older resumes recorded plain names even when the disk holds
+    // .part ones (the writer missed renamed_files). Probe: a
+    // missing plain file with a .part sibling gets the rename,
+    // or the restore reports 0% and re-downloads everything.
+    {
+        bool const partial_naming = [&] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return settings_.rename_partial_files;
+        }();
+        if (partial_naming && !destination.empty())
+        {
+            std::error_code pec;
+            for (int i = 0; i < ti.num_files(); ++i)
+            {
+                if (params.renamed_files.contains(lt::file_index_t(i)))
+                {
+                    continue;
+                }
+                auto const base_name = ti.files().file_path(lt::file_index_t(i), "");
+                if (base_name.empty() || ends_with_part(base_name))
+                {
+                    continue;
+                }
+                std::filesystem::path const plain = std::filesystem::path(destination) / base_name;
+                if (std::filesystem::is_regular_file(plain, pec))
+                {
+                    continue;
+                }
+                std::filesystem::path const part(plain.string() + ".part");
+                if (std::filesystem::is_regular_file(part, pec))
+                {
+                    params.renamed_files[lt::file_index_t(i)] = base_name + ".part";
+                }
+            }
+        }
     }
     // Totals / times and direct handle limits, in native units.
     params.total_uploaded = root.dict_find_int_value("uploaded", 0);
