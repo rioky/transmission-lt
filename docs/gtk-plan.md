@@ -26,6 +26,34 @@ and transgui-fyne — and works against any Transmission-compatible
 daemon (transmission-lt or upstream `transmission-daemon`), since
 the wire protocol is the same (rpc-version 19).
 
+## Two modes and a simple interface
+
+The client is aimed at less advanced users, so the interface stays
+simple and the daemon management is invisible unless something is
+wrong.
+
+- **Local mode (default).** If no remote server is configured, the
+  client starts the daemon itself and stops it on exit:
+  - Find `transmission-lt` next to the client binary, then in `PATH`.
+  - First probe the RPC port (default 9091, from `settings.json`):
+    if a daemon already answers, just attach — never spawn a second
+    one.
+  - Otherwise launch `transmission-lt --config-dir <dir>` as a child
+    process using the default config dir (shared with a standalone
+    daemon, so torrents/settings are the same), wait for
+    `session-get` to answer, then connect.
+  - On clean quit, terminate the child. If the client is killed,
+    the daemon may linger (note for later: process-group cleanup).
+- **Remote mode.** When the user configures a server URL, the client
+  never spawns a daemon and only talks to that server. An
+  unreachable server shows a friendly "server not responding" state
+  with Retry, not a raw error.
+- **Simple UI by default.** Main window: torrent list (name, status,
+  size, progress) with Add / Pause / Resume / Remove actions.
+  Queue moves, priorities, ratios and tracker/peer details live
+  behind a Details view; power settings behind an Advanced section.
+  First-run defaults need no configuration at all.
+
 ## Plan
 
 ### G1 — skeleton
@@ -36,9 +64,14 @@ the wire protocol is the same (rpc-version 19).
   `X-Transmission-Session-Id` handling (409 retry), JSON via
   nlohmann_json (already a dependency), `session-get` /
   `session-stats` sanity check.
+- Local daemon manager: probe → attach or spawn
+  `transmission-lt --config-dir <default>` as a child process,
+  wait for `session-get`, terminate the child on clean quit.
 - Main window showing the daemon version and a torrent list
   populated by a `torrent-get` poll; delta sync by torrent `id`
   (same approach as the Fyne client), reconnect with backoff.
+  Keep the list to name/status/size/progress; no power columns
+  until G3.
 
 ### G2 — actions
 - Start / stop / pause, queue up/down, remove (+ delete data),
@@ -56,8 +89,11 @@ the wire protocol is the same (rpc-version 19).
   names from `docs/rpc-parity.md`.
 
 ### G4 — preferences and polish
-- Settings: server URL, credentials, polling interval, download
-  directory defaults; persisted locally (not in `settings.json`).
+- Settings: server URL (empty = local daemon), credentials,
+  polling interval, download directory defaults; persisted locally
+  (not in `settings.json`). A single "Use a remote server" toggle
+  switches local/remote mode; everything else stays hidden in an
+  Advanced section.
 - i18n (en + ru) via gettext, mirroring `transgui-fyne` strings.
 - Tray icon (optional, GTK4 AppIndicator is finicky — decide after
   G1/G2).
