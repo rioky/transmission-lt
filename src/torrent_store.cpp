@@ -1611,6 +1611,16 @@ void TorrentStore::mark_partial_files(libtorrent::torrent_handle const& handle)
     }
     try
     {
+        // While files are being checked, file_progress() reports 0
+        // for everything: renaming on that would mark complete
+        // files .part too. The check-completion handler strips
+        // .part from the ones that turn out complete instead.
+        auto const state = handle.status().state;
+        if (state == lt::torrent_status::checking_files
+            || state == lt::torrent_status::checking_resume_data)
+        {
+            return;
+        }
         auto const info = handle.torrent_file();
         if (!info)
         {
@@ -3399,9 +3409,23 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
     }
     else if (auto const* a = lt::alert_cast<lt::state_changed_alert>(alert))
     {
+        if ((a->prev_state == lt::torrent_status::checking_files
+             || a->prev_state == lt::torrent_status::checking_resume_data)
+            && (a->state == lt::torrent_status::seeding
+                || a->state == lt::torrent_status::downloading))
+        {
+            // The file check just finished, so file_progress() is
+            // authoritative again: strip .part from files that
+            // turned out complete (mark_partial_files may have
+            // renamed them while the check was still pending).
+            clear_partial_files(a->handle);
+        }
         if (a->state == lt::torrent_status::seeding
             && a->prev_state != lt::torrent_status::seeding)
         {
+            // Belt and braces for downloads that finished without a
+            // file_completed_alert for every file.
+            clear_partial_files(a->handle);
             int const id = id_for_handle(a->handle);
             Settings settings;
             {
@@ -4061,6 +4085,16 @@ void TorrentStore::restore_resume()
     // Restore enqueued via start_one() without refreshing; apply the
     // queue limits once now instead of once per restored torrent.
     refresh_queue_activation();
+    // Torrents restored paused never pass through a start/pause
+    // cycle, so their .part files (renamed while a previous check
+    // was still pending) would linger: strip them once here.
+    if (rename_partial_files_enabled())
+    {
+        for (auto const& handle : all_handles())
+        {
+            clear_partial_files(handle);
+        }
+    }
 }
 
 // --- blocklist (M4) ----------------------------------------------------------
