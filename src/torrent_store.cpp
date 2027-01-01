@@ -3897,6 +3897,12 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 // each made restore quadratic on USB disks.
                 std::set<std::string> top_dirs;
                 bool need_root_listing = false;
+                // Longest common directory prefix of all files: if
+                // every file lives under one sub-directory (the
+                // usual case), walk only that sub-directory instead
+                // of the whole shared top-level tree.
+                std::vector<std::string> common_dir;
+                bool first_file = true;
                 for (int i = 0; i < ti.num_files(); ++i)
                 {
                     auto const path = ti.files().file_path(lt::file_index_t(i), "");
@@ -3909,6 +3915,57 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                     {
                         top_dirs.insert(path.substr(0, slash));
                     }
+                    std::vector<std::string> dirs;
+                    std::string current;
+                    for (std::size_t pos = 0; pos < path.size(); ++pos)
+                    {
+                        if (path[pos] == '/')
+                        {
+                            if (!current.empty())
+                            {
+                                dirs.push_back(current);
+                                current.clear();
+                            }
+                        }
+                        else
+                        {
+                            current.push_back(path[pos]);
+                        }
+                    }
+                    // `dirs` holds only directory components: the
+                    // final component (the filename) is in `current`.
+                    if (first_file)
+                    {
+                        common_dir = dirs;
+                        first_file = false;
+                    }
+                    else
+                    {
+                        std::size_t common = 0;
+                        while (common < common_dir.size()
+                               && common < dirs.size()
+                               && common_dir[common] == dirs[common])
+                        {
+                            ++common;
+                        }
+                        common_dir.resize(common);
+                    }
+                }
+                if (!common_dir.empty())
+                {
+                    // One sub-directory covers every file: drop the
+                    // top-level walk in favour of it.
+                    std::string joined;
+                    for (auto const& component : common_dir)
+                    {
+                        if (!joined.empty())
+                        {
+                            joined.push_back('/');
+                        }
+                        joined += component;
+                    }
+                    top_dirs.clear();
+                    top_dirs.insert(std::move(joined));
                 }
                 std::error_code wec;
                 std::filesystem::path const root =
