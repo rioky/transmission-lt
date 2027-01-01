@@ -1514,8 +1514,13 @@ void TorrentStore::refresh_queue_activation()
                     found->resume();
                     clear_partial_files(*found);
                 }
-                else
+                else if (auto const st = found->status();
+                         st.state != lt::torrent_status::checking_files
+                         && st.state != lt::torrent_status::checking_resume_data)
                 {
+                    // Never pause mid-check: a paused torrent stops
+                    // hashing (should_check_files) and the check
+                    // would stall until the next resume.
                     found->pause();
                     mark_partial_files(*found);
                 }
@@ -1935,6 +1940,21 @@ void TorrentStore::verify(std::vector<int> const& ids)
     {
         if (auto const found = handle(id))
         {
+            // libtorrent hashes only unpaused torrents
+            // (should_check_files() requires !m_paused), so a
+            // paused torrent's force_recheck() would sit in
+            // checking_files forever. Unpause, recheck, and
+            // re-pause when the check finishes.
+            auto const st = found->status();
+            bool const was_paused = bool(st.flags & lt::torrent_flags::paused);
+            if (was_paused && st.has_metadata)
+            {
+                // Magnets without metadata: force_recheck() is a
+                // no-op, so leave the pause alone.
+                found->resume();
+                std::lock_guard<std::mutex> lock(mutex_);
+                verify_repause_.insert(id);
+            }
             found->force_recheck();
         }
     }
@@ -3486,6 +3506,18 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         // processed before the check has updated progress, so
         // strip .part here too, once file_progress() is final.
         clear_partial_files(a->handle);
+        // verify() unpaused this torrent only for the check: put
+        // the pause back now that hashing is done.
+        int const id = id_for_handle(a->handle);
+        bool repause = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            repause = verify_repause_.erase(id) != 0;
+        }
+        if (repause)
+        {
+            a->handle.pause();
+        }
     }
     else if (auto const* a = lt::alert_cast<lt::state_changed_alert>(alert))
     {

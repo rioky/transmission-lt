@@ -409,6 +409,10 @@ private:
     // alert fires again, so the second finish does not recheck again.
     // Guarded by mutex_.
     std::unordered_set<int> complete_recheck_pending_;
+    // Ids verify() unpaused so their check can run (libtorrent
+    // only hashes unpaused torrents); re-paused on
+    // torrent_checked_alert. Guarded by mutex_.
+    std::unordered_set<int> verify_repause_;
     std::map<std::pair<int, std::string>, TrackerTimes> tracker_times_;
     // Queue helpers; caller holds mutex_ unless noted.
     void enqueue_locked(int id, bool seed_queue);
