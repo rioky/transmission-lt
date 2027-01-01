@@ -3590,6 +3590,11 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         {
             a->handle.pause();
         }
+        // A check slot just freed: start the next queued check
+        // now instead of waiting for the next sweep (15 s). The
+        // cap in refresh_queue_activation() resumes the first
+        // remaining checker and re-applies the queue limits.
+        refresh_queue_activation();
     }
     else if (auto const* a = lt::alert_cast<lt::state_changed_alert>(alert))
     {
