@@ -3915,7 +3915,41 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             std::lock_guard<std::mutex> lock(mutex_);
             return settings_.rename_partial_files;
         }();
-        if (partial_naming && !destination.empty())
+        // A file whose pieces are all in have_pieces is complete and
+        // therefore already plain-named (file_completed_alert strips
+        // .part), so probing it only wastes disk time: a completed
+        // 10k-file torrent used to walk its whole tree for nothing.
+        // Probe only when some renamed_files need validating or some
+        // file is incomplete.
+        auto const file_complete = [&](lt::file_index_t index) {
+            if (params.have_pieces.size()
+                < static_cast<std::size_t>(ti.num_pieces()))
+            {
+                return false;
+            }
+            auto const range = ti.files().file_piece_range(index);
+            for (auto piece = range._begin; piece < range._end; ++piece)
+            {
+                if (!params.have_pieces[lt::piece_index_t(static_cast<std::int32_t>(piece))])
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        bool need_probe = !params.renamed_files.empty();
+        if (!need_probe)
+        {
+            for (int i = 0; i < ti.num_files(); ++i)
+            {
+                if (!file_complete(lt::file_index_t(i)))
+                {
+                    need_probe = true;
+                    break;
+                }
+            }
+        }
+        if (partial_naming && !destination.empty() && need_probe)
         {
             // One recursive walk instead of two stat()s per file:
             // on USB-SATA disks the per-file stats (while libtorrent
@@ -4126,7 +4160,8 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             }
             for (int i = 0; i < ti.num_files(); ++i)
             {
-                if (params.renamed_files.contains(lt::file_index_t(i)))
+                if (params.renamed_files.contains(lt::file_index_t(i))
+                    || file_complete(lt::file_index_t(i)))
                 {
                     continue;
                 }
