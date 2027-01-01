@@ -1,3 +1,12 @@
+transmission-lt (0.2.5-1) unstable; urgency=medium
+
+  * Restore is two-phase: the torrent list loads first, then .part
+    names are probed and fixed; checks run one per physical disk by
+    default; user renames survive restarts; version reported as
+    "lt 0.2.5".
+
+ -- Reki <reki@nekolayer.net>  Sat, 02 Jan 2027 00:00:00 +0000
+
 transmission-lt (0.2.4-1) unstable; urgency=medium
 
   * Queue-waiting torrents stay queued across restarts; orphan
