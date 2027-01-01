@@ -179,9 +179,11 @@ struct Settings
     std::uint32_t cache_size_mib = 4;
     std::uint32_t download_queue_size = 5;
     // Max torrents hashing (checking_files) at once; 0 = no cap.
-    // Without it every unpaused torrent checks simultaneously on
-    // restore and the disk threads thrash.
-    std::uint32_t max_checking_torrents = 8;
+    // Upstream Transmission verifies one torrent at a time (a
+    // single verify thread); the default matches that, and the
+    // cap keeps a restore from starting hundreds of checks on the
+    // same disk threads.
+    std::uint32_t max_checking_torrents = 1;
     std::uint32_t peer_limit_global = 200;
     std::uint32_t peer_limit_per_torrent = 50;
     std::uint32_t queue_stalled_minutes = 30;

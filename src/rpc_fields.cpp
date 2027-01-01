@@ -194,6 +194,15 @@ bool effective_transport(Settings const& settings, bool flag, std::string_view t
 int transmission_status(libtorrent::torrent_status const& status, TorrentMeta const& meta)
 {
     bool const paused = bool(status.flags & libtorrent::torrent_flags::paused);
+    if (paused
+        && (status.state == libtorrent::torrent_status::checking_files
+            || status.state == libtorrent::torrent_status::checking_resume_data))
+    {
+        // Paused mid-check by the check-queue cap: waiting its
+        // turn, like upstream's CHECK_WAIT (verify state wins over
+        // queue state in upstream's activity()).
+        return 1;
+    }
     // Queue-paused torrents carry the paused flag too; they report
     // 3/5 (wait), not 0 -- a user-paused torrent is dequeued, so
     // meta.queued only ever means "waiting for a queue slot".
