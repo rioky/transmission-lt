@@ -1514,21 +1514,76 @@ void TorrentStore::refresh_queue_activation()
                     found->resume();
                     clear_partial_files(*found);
                 }
-                else if (auto const st = found->status();
-                         st.state != lt::torrent_status::checking_files
-                         && st.state != lt::torrent_status::checking_resume_data)
+                else
                 {
-                    // Never pause mid-check: a paused torrent stops
-                    // hashing (should_check_files) and the check
-                    // would stall until the next resume.
-                    found->pause();
-                    mark_partial_files(*found);
+                    // Pause beyond the limit even mid-check (a paused
+                    // torrent stops hashing and resumes when its slot
+                    // frees) -- except verify() torrents, whose check
+                    // must run to completion before the re-pause.
+                    bool const verifying = [&] {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        return verify_repause_.contains(queue[i]);
+                    }();
+                    if (!verifying)
+                    {
+                        found->pause();
+                        mark_partial_files(*found);
+                    }
                 }
             }
         }
     };
     apply(download, true);
     apply(seed, false);
+    // Check-queue depth: cap how many torrents hash at once, so a
+    // restore (or a batch of verifies) does not start hundreds of
+    // checks on the same disk threads. Excess checkers pause until
+    // a slot frees; the next refresh resumes them. Verify torrents
+    // are exempt (their check must finish before the re-pause).
+    if (settings.max_checking_torrents > 0)
+    {
+        std::size_t active = 0;
+        std::vector<lt::torrent_handle> pausable;
+        for (auto const& meta : metas())
+        {
+            if (!meta.has_info_hash)
+            {
+                continue;
+            }
+            auto const found = engine_.session().find_torrent(meta.info_hash);
+            if (!found.is_valid())
+            {
+                continue;
+            }
+            auto const st = found.status();
+            if (st.state != lt::torrent_status::checking_files
+                && st.state != lt::torrent_status::checking_resume_data)
+            {
+                continue;
+            }
+            bool const verifying = [&] {
+                std::lock_guard<std::mutex> lock(mutex_);
+                return verify_repause_.contains(meta.id);
+            }();
+            if (verifying)
+            {
+                ++active;
+            }
+            else
+            {
+                pausable.push_back(found);
+            }
+        }
+        // Keep the earliest checkers running, pause the tail.
+        std::size_t const keep = settings.max_checking_torrents > active
+            ? settings.max_checking_torrents - active
+            : 0;
+        for (std::size_t i = keep; i < pausable.size(); ++i)
+        {
+            pausable[i].pause();
+            mark_partial_files(pausable[i]);
+        }
+    }
     save_queue();
 }
 

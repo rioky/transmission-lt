@@ -409,6 +409,7 @@ void Settings::load_from_json(nlohmann::json const& doc_in)
         take_uint(doc, "cache-size-mib", cache_size_mib);
     }
     take_uint(doc, "download-queue-size", download_queue_size);
+    take_uint(doc, "max-checking-torrents", max_checking_torrents);
     take_uint(doc, "peer-limit-global", peer_limit_global);
     take_uint(doc, "peer-limit-per-torrent", peer_limit_per_torrent);
     take_uint(doc, "queue-stalled-minutes", queue_stalled_minutes);
@@ -571,6 +572,7 @@ nlohmann::json Settings::to_json() const
     set("script_torrent_done_seeding_enabled", script_torrent_done_seeding_enabled);
     set("script_torrent_done_seeding_filename", script_torrent_done_seeding_filename);
     set("seed-queue-enabled", seed_queue_enabled);
+    set("max-checking-torrents", max_checking_torrents);
     set("seed-queue-size", seed_queue_size);
     set("sequential-download", sequential_download);
     set("sequential_download", sequential_download);

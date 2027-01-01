@@ -178,6 +178,10 @@ struct Settings
     double seed_ratio_limit = 2.0;
     std::uint32_t cache_size_mib = 4;
     std::uint32_t download_queue_size = 5;
+    // Max torrents hashing (checking_files) at once; 0 = no cap.
+    // Without it every unpaused torrent checks simultaneously on
+    // restore and the disk threads thrash.
+    std::uint32_t max_checking_torrents = 8;
     std::uint32_t peer_limit_global = 200;
     std::uint32_t peer_limit_per_torrent = 50;
     std::uint32_t queue_stalled_minutes = 30;
