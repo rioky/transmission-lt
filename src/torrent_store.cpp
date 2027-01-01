@@ -1668,12 +1668,31 @@ void TorrentStore::refresh_queue_activation()
     {
         struct Checker
         {
+            int id;
             lt::torrent_handle handle;
             std::string disk;
         };
         std::vector<Checker> pausable;
         std::size_t active = 0;
         std::map<std::string, std::size_t> active_by_disk;
+        std::set<int> scanned;
+        // A torrent past its queue limit is paused by apply() above;
+        // the cap must not resurrect it over the queue limit.
+        auto const beyond_queue_limit = [&](int id) {
+            auto const at = [&](std::vector<int> const& queue,
+                                std::uint32_t size, bool enabled) {
+                if (!enabled || size == 0)
+                {
+                    return false;
+                }
+                auto const it = std::find(queue.begin(), queue.end(), id);
+                return it != queue.end()
+                    && static_cast<std::size_t>(it - queue.begin()) >= size;
+            };
+            return at(download, settings.download_queue_size,
+                      settings.download_queue_enabled)
+                || at(seed, settings.seed_queue_size, settings.seed_queue_enabled);
+        };
         for (auto const& meta : metas())
         {
             if (!meta.has_info_hash)
@@ -1694,6 +1713,7 @@ void TorrentStore::refresh_queue_activation()
             auto const disk = disk_key_for(meta.download_dir.empty()
                                                ? std::filesystem::path(found.save_path())
                                                : meta.download_dir);
+            scanned.insert(meta.id);
             bool const verifying = [&] {
                 std::lock_guard<std::mutex> lock(mutex_);
                 return verify_repause_.contains(meta.id);
@@ -1705,15 +1725,23 @@ void TorrentStore::refresh_queue_activation()
             }
             else
             {
-                pausable.push_back({found, disk});
+                pausable.push_back({meta.id, found, disk});
+            }
+        }
+        // Drop cap_paused_ entries for torrents no longer checking.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto it = cap_paused_.begin(); it != cap_paused_.end();)
+            {
+                it = scanned.contains(*it) ? ++it : cap_paused_.erase(it);
             }
         }
         // Keep checkers in id order (metas() order), first-come per
         // disk and under the global cap; pause the rest. A kept
-        // checker must be resumed explicitly: apply() above may
-        // have paused it (queue limit), and a paused checker
-        // otherwise never restarts on its own -- the cap only
-        // paused, so every checker sat in CHECK_WAIT.
+        // checker paused by the cap itself must be resumed
+        // explicitly -- a paused checker otherwise never restarts
+        // on its own. Torrents paused by the user or the queue
+        // limits stay paused: only cap_paused_ ids are resumed.
         std::vector<bool> keep(pausable.size(), false);
         std::map<std::string, std::size_t> kept_by_disk;
         std::size_t kept_global = 0;
@@ -1746,16 +1774,24 @@ void TorrentStore::refresh_queue_activation()
                                      & lt::torrent_flags::paused);
             if (keep[i])
             {
-                if (paused)
+                bool const was_cap_paused = [&] {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    return cap_paused_.contains(pausable[i].id);
+                }();
+                if (paused && was_cap_paused && !beyond_queue_limit(pausable[i].id))
                 {
                     pausable[i].handle.resume();
                     clear_partial_files(pausable[i].handle);
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    cap_paused_.erase(pausable[i].id);
                 }
             }
             else if (!paused)
             {
                 pausable[i].handle.pause();
                 mark_partial_files(pausable[i].handle);
+                std::lock_guard<std::mutex> lock(mutex_);
+                cap_paused_.insert(pausable[i].id);
             }
         }
     }
@@ -2093,6 +2129,7 @@ void TorrentStore::pause(std::vector<int> const& ids)
             mark_partial_files(*found);
         }
         std::lock_guard<std::mutex> lock(mutex_);
+        cap_paused_.erase(id); // user pause: the cap must not resume it
         dequeue_locked(id);
     }
     refresh_queue_activation(); // promote the next torrent into the slot
@@ -3679,7 +3716,11 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
             // (whether or not the setting is still enabled) and skip
             // the recheck, so it does not loop.
             bool const recheck_pending = complete_recheck_pending_.erase(id) != 0;
-            do_recheck = !recheck_pending && settings.torrent_complete_verify_enabled;
+            // verify() re-pauses this torrent on torrent_checked_alert
+            // (which fires right after this one): a second recheck
+            // would start on a paused torrent and never run.
+            do_recheck = !recheck_pending && !verify_repause_.contains(id)
+                && settings.torrent_complete_verify_enabled;
             if (do_recheck)
             {
                 complete_recheck_pending_.insert(id);
@@ -3747,6 +3788,7 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         if (repause)
         {
             a->handle.pause();
+            mark_partial_files(a->handle);
         }
         // A check slot just freed: start the next queued check
         // now instead of waiting for the next sweep (15 s). The
@@ -3936,16 +3978,18 @@ bool TorrentStore::apply_part_probe(lt::torrent_info const& ti,
     for (auto it = params.renamed_files.begin(); it != params.renamed_files.end();)
     {
         auto const renamed = it->second;
+        if (!ends_with_part(renamed))
+        {
+            // User renames (torrent-rename-path) survive restarts:
+            // only .part renames are auto-managed.
+            ++it;
+            continue;
+        }
         if (file_complete_in(ti, params, it->first))
         {
             // Complete files are plain-named by construction; the
             // .part twin is gone without touching disk.
             it = params.renamed_files.erase(it);
-            continue;
-        }
-        if (!ends_with_part(renamed))
-        {
-            ++it;
             continue;
         }
         auto const plain_name = renamed.substr(0, renamed.size() - 5);
@@ -4059,6 +4103,19 @@ void TorrentStore::run_pending_probes()
                 {
                     params.renamed_files[lt::file_index_t(i)] = std::string(saved);
                 }
+            }
+        }
+        // Mirror phase 1: complete .part renames were dropped
+        // before add_torrent, so the handle never had them.
+        for (auto it = params.renamed_files.begin(); it != params.renamed_files.end();)
+        {
+            if (file_complete_in(ti, params, it->first) && ends_with_part(it->second))
+            {
+                it = params.renamed_files.erase(it);
+            }
+            else
+            {
+                ++it;
             }
         }
         auto const initial_renamed = params.renamed_files;
@@ -4242,6 +4299,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
         }
     }
     leg_mark(leg_progress);
+    bool defer_start = false;
     if (probe_now)
     {
         apply_part_probe(ti, params, destination);
@@ -4250,9 +4308,11 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
     {
         // Complete files are plain-named by construction: drop
         // their stale .part renames in memory, no disk access.
+        // User renames (torrent-rename-path) are not .part names
+        // and must survive the restart.
         for (auto it = params.renamed_files.begin(); it != params.renamed_files.end();)
         {
-            if (file_complete_in(ti, params, it->first))
+            if (file_complete_in(ti, params, it->first) && ends_with_part(it->second))
             {
                 it = params.renamed_files.erase(it);
             }
@@ -4267,6 +4327,14 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             // run_pending_probes() fixes .part names on the handles.
             pending_probes_.push_back(
                 {ti.info_hashes().get_best(), destination, resume_path});
+            // Add paused and start only after the probe: an unpaused
+            // add with the wrong (plain) names would already write
+            // fresh plain files over the data still in *.part.
+            defer_start = !paused;
+            if (defer_start)
+            {
+                params.flags |= lt::torrent_flags::paused;
+            }
         }
     }
     leg_mark(leg_probe);
@@ -4324,6 +4392,11 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
         id = next_id_++;
         meta.id = id;
         metas_.emplace(id, std::move(meta));
+        if (defer_start)
+        {
+            // Started by restore_resume() after run_pending_probes().
+            deferred_starts_.insert(id);
+        }
         // Restoring is not adding: files_added_ counts only
         // torrents added this session, else it grows by N per restart.
     }
@@ -4392,7 +4465,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             id, static_cast<int>(root.dict_find_int_value("sequential_download_from_piece", -1)));
     }
     leg_mark(leg_setters);
-    if (!paused)
+    if (!paused && !defer_start)
     {
         start_one(id);
     }
@@ -4408,6 +4481,11 @@ void TorrentStore::restore_resume()
         return;
     }
     pending_probes_.clear();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        deferred_starts_.clear();
+        cap_paused_.clear();
+    }
     // Periodically re-apply the queue / check caps while restoring:
     // start_one() resumes every unpaused torrent, and without an
     // intervening refresh hundreds would hash at once on the disk
@@ -4738,6 +4816,19 @@ void TorrentStore::restore_resume()
     // were started by add_torrent show as waiting/checking via the
     // check cap in refresh_queue_activation() below.
     run_pending_probes();
+    // Now that .part names are right, start the torrents phase 1
+    // added paused for the deferred probe.
+    {
+        std::set<int> deferred;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            deferred.swap(deferred_starts_);
+        }
+        for (int const id : deferred)
+        {
+            start_one(id);
+        }
+    }
     // Re-queue torrents the sidecar recorded as queued but which
     // came back paused: start_one() only enqueued the resumed
     // ones, so queue-waiting torrents (paused by the queue, not

@@ -433,6 +433,14 @@ private:
         std::filesystem::path resume_path;
     };
     std::vector<PendingProbe> pending_probes_;
+    // Ids added paused because their .part probe is deferred;
+    // started by restore_resume() after run_pending_probes().
+    // Guarded by mutex_.
+    std::set<int> deferred_starts_;
+    // Ids currently paused by the check cap (not by the user or
+    // the queues): only these may the cap resume. Guarded by
+    // mutex_.
+    std::unordered_set<int> cap_paused_;
     // Queue helpers; caller holds mutex_ unless noted.
     void enqueue_locked(int id, bool seed_queue);
     void dequeue_locked(int id);
