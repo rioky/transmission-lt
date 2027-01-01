@@ -3949,6 +3949,32 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 }
             }
         }
+        // Disk access is needed only for incomplete files: a complete
+        // file's rename is dropped (and its plain name assumed) from
+        // have_pieces alone, without a walk or stats. A complete
+        // 8k-file torrent with stale .part renames used to walk all
+        // its subdirectories for nothing.
+        bool need_disk = false;
+        for (auto const& [index, _] : params.renamed_files)
+        {
+            if (!file_complete(index))
+            {
+                need_disk = true;
+                break;
+            }
+        }
+        if (!need_disk)
+        {
+            for (int i = 0; i < ti.num_files(); ++i)
+            {
+                if (!params.renamed_files.contains(lt::file_index_t(i))
+                    && !file_complete(lt::file_index_t(i)))
+                {
+                    need_disk = true;
+                    break;
+                }
+            }
+        }
         if (partial_naming && !destination.empty() && need_probe)
         {
             // One recursive walk instead of two stat()s per file:
@@ -3964,7 +3990,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 // shared top-level directory (thousands of other
                 // torrents' files) to check a handful of files is
                 // slower on USB disks than a few stats.
-                if (ti.num_files() >= 256)
+                if (need_disk && ti.num_files() >= 256)
                 {
                 // Scope the walk to this torrent's top-level path
                 // components: many torrents share one download dir
@@ -4127,6 +4153,13 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             for (auto it = params.renamed_files.begin(); it != params.renamed_files.end();)
             {
                 auto const renamed = it->second;
+                if (file_complete(it->first))
+                {
+                    // Complete files are plain-named by construction;
+                    // the .part twin is gone without touching disk.
+                    it = params.renamed_files.erase(it);
+                    continue;
+                }
                 if (!ends_with_part(renamed))
                 {
                     ++it;
