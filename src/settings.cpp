@@ -410,6 +410,15 @@ void Settings::load_from_json(nlohmann::json const& doc_in)
     }
     take_uint(doc, "download-queue-size", download_queue_size);
     take_uint(doc, "max-checking-torrents", max_checking_torrents);
+    take_uint(doc, "max-checking-torrents-per-disk", max_checking_torrents_per_disk);
+    // Legacy upgrade: 1 used to be the global default, written by
+    // set() on every save. Without the per-disk key, treat a lone
+    // "1" as that old default (no global cap) so the per-disk cap
+    // takes over; an explicit other value is kept as-is.
+    if (!doc.contains("max-checking-torrents-per-disk") && max_checking_torrents == 1)
+    {
+        max_checking_torrents = 0;
+    }
     take_uint(doc, "peer-limit-global", peer_limit_global);
     take_uint(doc, "peer-limit-per-torrent", peer_limit_per_torrent);
     take_uint(doc, "queue-stalled-minutes", queue_stalled_minutes);
@@ -573,6 +582,7 @@ nlohmann::json Settings::to_json() const
     set("script_torrent_done_seeding_filename", script_torrent_done_seeding_filename);
     set("seed-queue-enabled", seed_queue_enabled);
     set("max-checking-torrents", max_checking_torrents);
+    set("max-checking-torrents-per-disk", max_checking_torrents_per_disk);
     set("seed-queue-size", seed_queue_size);
     set("sequential-download", sequential_download);
     set("sequential_download", sequential_download);

@@ -178,12 +178,16 @@ struct Settings
     double seed_ratio_limit = 2.0;
     std::uint32_t cache_size_mib = 4;
     std::uint32_t download_queue_size = 5;
-    // Max torrents hashing (checking_files) at once; 0 = no cap.
-    // Upstream Transmission verifies one torrent at a time (a
-    // single verify thread); the default matches that, and the
-    // cap keeps a restore from starting hundreds of checks on the
-    // same disk threads.
-    std::uint32_t max_checking_torrents = 1;
+    // Max torrents hashing (checking_files) at once, globally;
+    // 0 = no global cap. The per-disk cap below is the default
+    // constraint: hashing is disk-bound, so one check per physical
+    // disk keeps a restore (or a batch of verifies) from starting
+    // hundreds of checks on the same disk threads, while distinct
+    // disks hash in parallel.
+    std::uint32_t max_checking_torrents = 0;
+    // Max torrents hashing at once per physical disk (identified
+    // by st_dev of the save path); 0 = no per-disk cap.
+    std::uint32_t max_checking_torrents_per_disk = 1;
     std::uint32_t peer_limit_global = 200;
     std::uint32_t peer_limit_per_torrent = 50;
     std::uint32_t queue_stalled_minutes = 30;

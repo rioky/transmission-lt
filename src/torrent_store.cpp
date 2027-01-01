@@ -46,6 +46,7 @@
 #else
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -495,6 +496,53 @@ bool probe_exempt(lt::bdecode_node const& root, lt::torrent_info const& ti,
     }
     return params.have_pieces.empty() && params.unfinished_pieces.empty()
         && root.dict_find_int_value("downloaded", 0) == 0;
+}
+
+// Identity of the physical disk a save path lives on, for the
+// per-disk check cap. POSIX: st_dev of the deepest existing
+// ancestor (bind mounts share a device, distinct partitions do
+// not). Windows: the volume serial of the drive root, falling
+// back to the drive letter. Unknown paths fall back to the path
+// root, so unstattable torrents still share one bucket.
+std::string disk_key_for(std::filesystem::path const& path)
+{
+    if (path.empty())
+    {
+        return "unknown";
+    }
+#if defined(_WIN32)
+    auto const root = path.root_path();
+    if (!root.empty())
+    {
+        DWORD serial = 0;
+        DWORD max_component = 0;
+        std::uint64_t free_bytes = 0;
+        if (GetVolumeInformationW(root.wstring().c_str(), nullptr, 0, &serial,
+                                  &max_component, nullptr, nullptr, 0)
+            && serial != 0)
+        {
+            return "vol:" + std::to_string(serial);
+        }
+        return "drive:" + root.string();
+    }
+    return "unknown";
+#else
+    std::filesystem::path probe = path;
+    while (!probe.empty())
+    {
+        struct stat st {};
+        if (::stat(probe.c_str(), &st) == 0)
+        {
+            return "dev:" + std::to_string(static_cast<unsigned long long>(st.st_dev));
+        }
+        if (!probe.has_parent_path() || probe.parent_path() == probe)
+        {
+            break;
+        }
+        probe = probe.parent_path();
+    }
+    return "path:" + path.root_path().string();
+#endif
 }
 
 // rename-partial-files: whether a file path already carries the
@@ -1608,15 +1656,24 @@ void TorrentStore::refresh_queue_activation()
     };
     apply(download, true);
     apply(seed, false);
-    // Check-queue depth: cap how many torrents hash at once, so a
-    // restore (or a batch of verifies) does not start hundreds of
-    // checks on the same disk threads. Excess checkers pause until
-    // a slot frees; the next refresh resumes them. Verify torrents
-    // are exempt (their check must finish before the re-pause).
-    if (settings.max_checking_torrents > 0)
+    // Check-queue depth: cap how many torrents hash at once -- one
+    // per physical disk by default (hashing is disk-bound), plus a
+    // global cap when set -- so a restore (or a batch of verifies)
+    // does not start hundreds of checks on the same disk threads.
+    // Excess checkers pause until a slot frees; the next refresh
+    // resumes them. Verify torrents are exempt (their check must
+    // finish before the re-pause) but still occupy their disk and
+    // the global slot.
+    if (settings.max_checking_torrents > 0 || settings.max_checking_torrents_per_disk > 0)
     {
+        struct Checker
+        {
+            lt::torrent_handle handle;
+            std::string disk;
+        };
+        std::vector<Checker> pausable;
         std::size_t active = 0;
-        std::vector<lt::torrent_handle> pausable;
+        std::map<std::string, std::size_t> active_by_disk;
         for (auto const& meta : metas())
         {
             if (!meta.has_info_hash)
@@ -1634,6 +1691,9 @@ void TorrentStore::refresh_queue_activation()
             {
                 continue;
             }
+            auto const disk = disk_key_for(meta.download_dir.empty()
+                                               ? found.save_path()
+                                               : meta.download_dir);
             bool const verifying = [&] {
                 std::lock_guard<std::mutex> lock(mutex_);
                 return verify_repause_.contains(meta.id);
@@ -1641,38 +1701,61 @@ void TorrentStore::refresh_queue_activation()
             if (verifying)
             {
                 ++active;
+                ++active_by_disk[disk];
             }
             else
             {
-                pausable.push_back(found);
+                pausable.push_back({found, disk});
             }
         }
-        // Keep the earliest checkers running, pause the tail. The
-        // first `keep` must be resumed explicitly: apply() above
-        // may have paused them (queue limit), and a paused
-        // checker otherwise never restarts on its own -- the
-        // cap only paused, so every checker sat in CHECK_WAIT.
-        std::size_t const keep = std::min(
-            settings.max_checking_torrents > active ? settings.max_checking_torrents - active : std::size_t{0},
-            pausable.size());
+        // Keep checkers in id order (metas() order), first-come per
+        // disk and under the global cap; pause the rest. A kept
+        // checker must be resumed explicitly: apply() above may
+        // have paused it (queue limit), and a paused checker
+        // otherwise never restarts on its own -- the cap only
+        // paused, so every checker sat in CHECK_WAIT.
+        std::vector<bool> keep(pausable.size(), false);
+        std::map<std::string, std::size_t> kept_by_disk;
+        std::size_t kept_global = 0;
+        for (std::size_t i = 0; i < pausable.size(); ++i)
+        {
+            if (settings.max_checking_torrents > 0
+                && active + kept_global >= settings.max_checking_torrents)
+            {
+                continue;
+            }
+            if (settings.max_checking_torrents_per_disk > 0
+                && active_by_disk[pausable[i].disk] + kept_by_disk[pausable[i].disk]
+                       >= settings.max_checking_torrents_per_disk)
+            {
+                continue;
+            }
+            keep[i] = true;
+            ++kept_by_disk[pausable[i].disk];
+            ++kept_global;
+        }
         // A handle can go stale between the scan and here if the
         // torrent was removed in another thread.
-        for (std::size_t i = 0; i < keep; ++i)
+        for (std::size_t i = 0; i < pausable.size(); ++i)
         {
-            if (pausable[i].is_valid()
-                && bool(pausable[i].status().flags & lt::torrent_flags::paused))
+            if (!pausable[i].handle.is_valid())
             {
-                pausable[i].resume();
-                clear_partial_files(pausable[i]);
+                continue;
             }
-        }
-        for (std::size_t i = keep; i < pausable.size(); ++i)
-        {
-            if (pausable[i].is_valid()
-                && !bool(pausable[i].status().flags & lt::torrent_flags::paused))
+            bool const paused = bool(pausable[i].handle.status().flags
+                                     & lt::torrent_flags::paused);
+            if (keep[i])
             {
-                pausable[i].pause();
-                mark_partial_files(pausable[i]);
+                if (paused)
+                {
+                    pausable[i].handle.resume();
+                    clear_partial_files(pausable[i].handle);
+                }
+            }
+            else if (!paused)
+            {
+                pausable[i].handle.pause();
+                mark_partial_files(pausable[i].handle);
             }
         }
     }
