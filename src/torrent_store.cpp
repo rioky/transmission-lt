@@ -1574,14 +1574,31 @@ void TorrentStore::refresh_queue_activation()
                 pausable.push_back(found);
             }
         }
-        // Keep the earliest checkers running, pause the tail.
-        std::size_t const keep = settings.max_checking_torrents > active
-            ? settings.max_checking_torrents - active
-            : 0;
+        // Keep the earliest checkers running, pause the tail. The
+        // first `keep` must be resumed explicitly: apply() above
+        // may have paused them (queue limit), and a paused
+        // checker otherwise never restarts on its own -- the
+        // cap only paused, so every checker sat in CHECK_WAIT.
+        std::size_t const keep = std::min(
+            settings.max_checking_torrents > active ? settings.max_checking_torrents - active : std::size_t{0},
+            pausable.size());
+        // A handle can go stale between the scan and here if the
+        // torrent was removed in another thread.
+        for (std::size_t i = 0; i < keep; ++i)
+        {
+            if (pausable[i].is_valid())
+            {
+                pausable[i].resume();
+                clear_partial_files(pausable[i]);
+            }
+        }
         for (std::size_t i = keep; i < pausable.size(); ++i)
         {
-            pausable[i].pause();
-            mark_partial_files(pausable[i]);
+            if (pausable[i].is_valid())
+            {
+                pausable[i].pause();
+                mark_partial_files(pausable[i]);
+            }
         }
     }
     save_queue();
