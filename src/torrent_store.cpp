@@ -1509,10 +1509,27 @@ void TorrentStore::refresh_queue_activation()
         {
             if (auto const found = handle(queue[i]))
             {
+                bool const paused = bool(found->status().flags
+                                         & lt::torrent_flags::paused);
                 if (i < limit)
                 {
+                    // Skip torrents already running: resuming and
+                    // re-statting every file of every queued
+                    // torrent on each refresh made restore crawl
+                    // (clear_partial_files runs per file). The
+                    // check-exit handler clears .part on its own.
+                    if (!paused)
+                    {
+                        continue;
+                    }
                     found->resume();
                     clear_partial_files(*found);
+                }
+                else if (paused)
+                {
+                    // Already paused beyond the limit: the .part
+                    // marking was done when it was paused.
+                    continue;
                 }
                 else
                 {
@@ -1586,7 +1603,8 @@ void TorrentStore::refresh_queue_activation()
         // torrent was removed in another thread.
         for (std::size_t i = 0; i < keep; ++i)
         {
-            if (pausable[i].is_valid())
+            if (pausable[i].is_valid()
+                && bool(pausable[i].status().flags & lt::torrent_flags::paused))
             {
                 pausable[i].resume();
                 clear_partial_files(pausable[i]);
@@ -1594,7 +1612,8 @@ void TorrentStore::refresh_queue_activation()
         }
         for (std::size_t i = keep; i < pausable.size(); ++i)
         {
-            if (pausable[i].is_valid())
+            if (pausable[i].is_valid()
+                && !bool(pausable[i].status().flags & lt::torrent_flags::paused))
             {
                 pausable[i].pause();
                 mark_partial_files(pausable[i]);
@@ -3751,6 +3770,26 @@ void TorrentStore::save_resume_all()
 bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                                                std::filesystem::path const& resume_path)
 {
+    auto leg_prev = std::chrono::steady_clock::now();
+    std::int64_t leg_load = 0, leg_progress = 0, leg_probe = 0, leg_add = 0;
+    std::int64_t leg_setters = 0, leg_start = 0;
+    auto const leg_mark = [&](std::int64_t& acc) {
+        auto const now = std::chrono::steady_clock::now();
+        acc += std::chrono::duration_cast<std::chrono::milliseconds>(now - leg_prev).count();
+        leg_prev = now;
+    };
+    auto const leg_report = [&] {
+        std::int64_t const total = leg_load + leg_progress + leg_probe + leg_add
+            + leg_setters + leg_start;
+        if (total > 2000)
+        {
+            std::cerr << "legacy slow: " << resume_path.filename().string()
+                      << " total=" << total << " load=" << leg_load
+                      << " progress=" << leg_progress << " probe=" << leg_probe
+                      << " add=" << leg_add << " setters=" << leg_setters
+                      << " start=" << leg_start << '\n';
+        }
+    };
     std::string const destination = root.dict_find_string("destination")
         ? root.dict_find_string("destination").string_value().to_string()
         : std::string{};
@@ -3777,6 +3816,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
     {
         return false;
     }
+    leg_mark(leg_load);
 
     lt::add_torrent_params params;
     params.ti = std::make_shared<lt::torrent_info>(ti); // torrent_info has no move ctor
@@ -3865,6 +3905,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             }
         }
     }
+    leg_mark(leg_progress);
     // Older resumes recorded plain names even when the disk holds
     // .part ones (the writer missed renamed_files). Probe: a
     // missing plain file with a .part sibling gets the rename,
@@ -3895,7 +3936,14 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 // components: many torrents share one download dir
                 // (e.g. _pics_train), and walking the whole tree for
                 // each made restore quadratic on USB disks.
-                std::set<std::string> top_dirs;
+                // Walk directories: normally the first two path
+                // components (e.g. "[Patreon]/073 Samara"), not the
+                // whole shared top-level tree. A torrent spanning
+                // several top dirs (Ferdinand: [Patreon], [Boosty],
+                // [Collection old]) used to walk all of them and
+                // stall restore for tens of seconds on USB disks.
+                // Files directly in a top dir fall back to it.
+                std::set<std::string> walk_dirs;
                 bool need_root_listing = false;
                 // Longest common directory prefix of all files: if
                 // every file lives under one sub-directory (the
@@ -3906,14 +3954,9 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 for (int i = 0; i < ti.num_files(); ++i)
                 {
                     auto const path = ti.files().file_path(lt::file_index_t(i), "");
-                    auto const slash = path.find('/');
-                    if (slash == std::string::npos)
+                    if (path.find('/') == std::string::npos)
                     {
                         need_root_listing = true;
-                    }
-                    else
-                    {
-                        top_dirs.insert(path.substr(0, slash));
                     }
                     std::vector<std::string> dirs;
                     std::string current;
@@ -3934,6 +3977,14 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                     }
                     // `dirs` holds only directory components: the
                     // final component (the filename) is in `current`.
+                    if (dirs.size() >= 2)
+                    {
+                        walk_dirs.insert(dirs[0] + '/' + dirs[1]);
+                    }
+                    else if (!dirs.empty())
+                    {
+                        walk_dirs.insert(dirs[0]);
+                    }
                     if (first_file)
                     {
                         common_dir = dirs;
@@ -3964,8 +4015,8 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                         }
                         joined += component;
                     }
-                    top_dirs.clear();
-                    top_dirs.insert(std::move(joined));
+                    walk_dirs.clear();
+                    walk_dirs.insert(std::move(joined));
                 }
                 std::error_code wec;
                 std::filesystem::path const root =
@@ -4000,7 +4051,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                         on_disk.insert(listing.begin(), listing.end());
                         probe_cache_.emplace(std::make_pair(root_key, std::string{}), std::move(listing));
                     }
-                    for (auto const& top : top_dirs)
+                    for (auto const& top : walk_dirs)
                     {
                         if (use_cached(top, on_disk))
                         {
@@ -4110,6 +4161,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             }
         }
     }
+    leg_mark(leg_probe);
     if (!params.renamed_files.empty())
     {
         std::cerr << "restore probe: "
@@ -4141,6 +4193,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
 
     lt::error_code add_ec;
     auto const added = engine_.session().add_torrent(std::move(params), add_ec);
+    leg_mark(leg_add);
     if (add_ec || !added.is_valid())
     {
         return false;
@@ -4230,10 +4283,13 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
         set_sequential_download_from_piece(
             id, static_cast<int>(root.dict_find_int_value("sequential_download_from_piece", -1)));
     }
+    leg_mark(leg_setters);
     if (!paused)
     {
         start_one(id);
     }
+    leg_mark(leg_start);
+    leg_report();
     return true;
 }
 
@@ -4249,11 +4305,18 @@ void TorrentStore::restore_resume()
     // intervening refresh hundreds would hash at once on the disk
     // threads and the restore would crawl on USB disks.
     std::size_t restored_since_refresh = 0;
+    std::int64_t timing_legacy = 0, timing_decode = 0, timing_add = 0;
+    std::int64_t timing_setters = 0, timing_start = 0, timing_refresh = 0;
+    std::int64_t timing_total = 0;
+    std::size_t timing_processed = 0;
     auto const maybe_refresh = [&] {
         if (++restored_since_refresh >= 64)
         {
             restored_since_refresh = 0;
+            auto const rt0 = std::chrono::steady_clock::now();
             refresh_queue_activation();
+            timing_refresh += std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - rt0).count();
         }
     };
     // Own-state sidecar, matched by hash after re-adding.
@@ -4321,6 +4384,12 @@ void TorrentStore::restore_resume()
         return value;
     };
     auto process_resume_file = [&](std::filesystem::path const& resume_path) {
+        auto pt_prev = std::chrono::steady_clock::now();
+        auto const mark = [&](std::int64_t& acc) {
+            auto const now = std::chrono::steady_clock::now();
+            acc += std::chrono::duration_cast<std::chrono::milliseconds>(now - pt_prev).count();
+            pt_prev = now;
+        };
         if (resume_path.extension() != ".resume")
         {
             return;
@@ -4347,6 +4416,7 @@ void TorrentStore::restore_resume()
                 return;
             }
             restore_transmission_resume(root, resume_path);
+            mark(timing_legacy);
             return;
         }
         seen_hashes.insert(lowercased(resume_path.stem().string()));
@@ -4404,8 +4474,10 @@ void TorrentStore::restore_resume()
         }
         params.flags &= ~lt::torrent_flags::auto_managed;
         params.flags &= ~lt::torrent_flags::duplicate_is_error;
+        mark(timing_decode);
         lt::error_code add_ec;
         auto const added = engine_.session().add_torrent(std::move(params), add_ec);
+        mark(timing_add);
         if (add_ec || !added.is_valid())
         {
             return;
@@ -4496,18 +4568,40 @@ void TorrentStore::restore_resume()
                 break;
             }
         }
+        mark(timing_setters);
         // Paused flag came from the resume params; re-apply the
         // queue membership for active torrents.
         if (!bool(st.flags & lt::torrent_flags::paused))
         {
             start_one(id);
         }
+        mark(timing_start);
     };
     for (auto const& entry : std::filesystem::directory_iterator(resume_dir_, ec))
     {
         if (entry.is_regular_file())
         {
+            auto const restore_t0 = std::chrono::steady_clock::now();
             process_resume_file(entry.path());
+            auto const restore_dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - restore_t0).count();
+            timing_total += restore_dt;
+            if (++timing_processed % 200 == 0)
+            {
+                std::cerr << "restore timing: processed=" << timing_processed
+                          << " total_ms=" << timing_total
+                          << " legacy=" << timing_legacy
+                          << " decode=" << timing_decode
+                          << " add=" << timing_add
+                          << " setters=" << timing_setters
+                          << " start=" << timing_start
+                          << " refresh=" << timing_refresh << '\n';
+            }
+            if (restore_dt > 2000)
+            {
+                std::cerr << "restore slow: " << entry.path().filename().string()
+                          << " " << restore_dt << " ms\n";
+            }
             maybe_refresh();
         }
     }
