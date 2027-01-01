@@ -109,11 +109,9 @@ int main(int argc, char const* argv[])
     std::signal(SIGTERM, on_signal);
 
     engine.start();
-    store.restore_resume();
-    if (settings.blocklist_enabled)
-    {
-        store.update_blocklist(settings);
-    }
+    // RPC up before restore: with ~2000 torrents restore takes
+    // minutes, and clients should connect immediately (the list
+    // fills in as torrents are restored) instead of hanging.
     if (rpc)
     {
         rpc->start();
@@ -123,6 +121,11 @@ int main(int argc, char const* argv[])
     else
     {
         std::cerr << "transmission-lt: RPC disabled (rpc-enabled=false)\n";
+    }
+    store.restore_resume();
+    if (settings.blocklist_enabled)
+    {
+        store.update_blocklist(settings);
     }
     std::cerr << "  download-dir: " << settings.download_dir << '\n'
               << "  Ctrl+C to stop\n";
