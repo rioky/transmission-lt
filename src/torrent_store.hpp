@@ -414,6 +414,12 @@ private:
     // torrent_checked_alert. Guarded by mutex_.
     std::unordered_set<int> verify_repause_;
     std::map<std::pair<int, std::string>, TrackerTimes> tracker_times_;
+    // Restore-only probe cache: (download root, top-level dir) ->
+    // relative paths found under it. Many torrents share a download
+    // dir (e.g. _pics_train), so walking a shared top dir once per
+    // torrent made restore quadratic on USB disks. Cleared at the
+    // start of restore_resume(); only the restore loop uses it.
+    std::map<std::pair<std::string, std::string>, std::unordered_set<std::string>> probe_cache_;
     // Queue helpers; caller holds mutex_ unless noted.
     void enqueue_locked(int id, bool seed_queue);
     void dequeue_locked(int id);

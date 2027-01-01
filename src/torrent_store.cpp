@@ -3910,8 +3910,20 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 if (std::filesystem::is_directory(root, wec))
                 {
                     walked = true;
-                    if (need_root_listing)
+                    auto const root_key = root.string();
+                    auto const use_cached = [&](std::string const& key,
+                                                std::unordered_set<std::string>& out) -> bool {
+                        auto const it = probe_cache_.find({root_key, key});
+                        if (it == probe_cache_.end())
+                        {
+                            return false;
+                        }
+                        out.insert(it->second.begin(), it->second.end());
+                        return true;
+                    };
+                    if (need_root_listing && !use_cached("", on_disk))
                     {
+                        std::unordered_set<std::string> listing;
                         for (auto it = std::filesystem::directory_iterator(root, wec);
                              it != std::filesystem::directory_iterator(); it.increment(wec))
                         {
@@ -3920,16 +3932,23 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                                 wec.clear();
                                 continue;
                             }
-                            on_disk.insert(it->path().filename().generic_string());
+                            listing.insert(it->path().filename().generic_string());
                         }
+                        on_disk.insert(listing.begin(), listing.end());
+                        probe_cache_.emplace(std::make_pair(root_key, std::string{}), std::move(listing));
                     }
                     for (auto const& top : top_dirs)
                     {
+                        if (use_cached(top, on_disk))
+                        {
+                            continue;
+                        }
                         std::filesystem::path const sub = root / top;
                         if (!std::filesystem::is_directory(sub, wec))
                         {
                             continue;
                         }
+                        std::unordered_set<std::string> found;
                         for (auto it = std::filesystem::recursive_directory_iterator(sub, wec);
                              it != std::filesystem::recursive_directory_iterator();
                              it.increment(wec))
@@ -3942,9 +3961,11 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                             auto const rel = it->path().lexically_relative(root);
                             if (!rel.empty() && rel != ".")
                             {
-                                on_disk.insert(rel.generic_string());
+                                found.insert(rel.generic_string());
                             }
                         }
+                        probe_cache_.emplace(std::make_pair(root_key, top), std::move(found));
+                        on_disk.insert(found.begin(), found.end());
                     }
                 }
             }
@@ -4158,6 +4179,19 @@ void TorrentStore::restore_resume()
     {
         return;
     }
+    probe_cache_.clear();
+    // Periodically re-apply the queue / check caps while restoring:
+    // start_one() resumes every unpaused torrent, and without an
+    // intervening refresh hundreds would hash at once on the disk
+    // threads and the restore would crawl on USB disks.
+    std::size_t restored_since_refresh = 0;
+    auto const maybe_refresh = [&] {
+        if (++restored_since_refresh >= 64)
+        {
+            restored_since_refresh = 0;
+            refresh_queue_activation();
+        }
+    };
     // Own-state sidecar, matched by hash after re-adding.
     nlohmann::json saved;
     {
@@ -4410,6 +4444,7 @@ void TorrentStore::restore_resume()
         if (entry.is_regular_file())
         {
             process_resume_file(entry.path());
+            maybe_refresh();
         }
     }
     // Adopt a legacy upstream config next to this one (e.g.
@@ -4427,6 +4462,7 @@ void TorrentStore::restore_resume()
                 if (entry.is_regular_file())
                 {
                     process_resume_file(entry.path());
+                    maybe_refresh();
                 }
             }
         }
