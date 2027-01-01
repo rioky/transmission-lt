@@ -463,15 +463,13 @@ bool file_complete_in(lt::torrent_info const& ti,
     return true;
 }
 
-// Cheap (CPU-only) gate for the .part probe: some renamed_files
-// to validate, or some incomplete file.
+// Cheap (CPU-only) gate for the .part probe: some incomplete file.
+// Completed torrents need no probe at all (complete files are
+// plain-named by construction); never-started ones are filtered
+// by probe_exempt() from the resume counters.
 bool part_probe_needed(lt::torrent_info const& ti,
                        lt::add_torrent_params const& params)
 {
-    if (!params.renamed_files.empty())
-    {
-        return true;
-    }
     for (int i = 0; i < ti.num_files(); ++i)
     {
         if (!file_complete_in(ti, params, lt::file_index_t(i)))
@@ -480,6 +478,23 @@ bool part_probe_needed(lt::torrent_info const& ti,
         }
     }
     return false;
+}
+
+// Resume counters say the torrent never started downloading (no
+// bytes, no pieces, no unfinished blocks) or finished (done-date
+// / all bytes): nothing on disk can be a stray .part, so the
+// probe is pointless. Partial downloads are the exception, and
+// forced rechecks (verify()) bypass the probe entirely.
+bool probe_exempt(lt::bdecode_node const& root, lt::torrent_info const& ti,
+                  lt::add_torrent_params const& params)
+{
+    if (root.dict_find_int_value("done-date", 0) != 0
+        || root.dict_find_int_value("downloaded", 0) >= ti.total_size())
+    {
+        return true;
+    }
+    return params.have_pieces.empty() && params.unfinished_pieces.empty()
+        && root.dict_find_int_value("downloaded", 0) == 0;
 }
 
 // rename-partial-files: whether a file path already carries the
@@ -4148,11 +4163,28 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
     {
         apply_part_probe(ti, params, destination);
     }
-    else if (part_probe_needed(ti, params))
+    else
     {
-        // Probe deferred: the list loads first, then
-        // run_pending_probes() fixes .part names on the handles.
-        pending_probes_.push_back({ti.info_hashes().get_best(), destination, resume_path});
+        // Complete files are plain-named by construction: drop
+        // their stale .part renames in memory, no disk access.
+        for (auto it = params.renamed_files.begin(); it != params.renamed_files.end();)
+        {
+            if (file_complete_in(ti, params, it->first))
+            {
+                it = params.renamed_files.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        if (part_probe_needed(ti, params) && !probe_exempt(root, ti, params))
+        {
+            // Probe deferred: the list loads first, then
+            // run_pending_probes() fixes .part names on the handles.
+            pending_probes_.push_back(
+                {ti.info_hashes().get_best(), destination, resume_path});
+        }
     }
     leg_mark(leg_probe);
     if (!params.renamed_files.empty())
