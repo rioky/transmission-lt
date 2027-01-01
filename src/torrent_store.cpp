@@ -3831,6 +3831,46 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                     }
                 }
             }
+            // Stale .part renames: the resume `files` list may
+            // still name files .part while the disk holds the plain
+            // versions (renamed back after a check). Looking for
+            // .part then finds nothing and the torrent reports 0%
+            // forever. Drop the rename when the plain file is
+            // there and the .part twin is not.
+            for (auto it = params.renamed_files.begin(); it != params.renamed_files.end();)
+            {
+                auto const renamed = it->second;
+                if (!ends_with_part(renamed))
+                {
+                    ++it;
+                    continue;
+                }
+                auto const plain_name = renamed.substr(0, renamed.size() - 5);
+                bool plain_exists = false;
+                bool part_exists = false;
+                if (walked)
+                {
+                    plain_exists = on_disk.contains(plain_name);
+                    part_exists = on_disk.contains(renamed);
+                }
+                else
+                {
+                    std::error_code pec;
+                    std::filesystem::path const plain =
+                        std::filesystem::path(destination) / plain_name;
+                    plain_exists = std::filesystem::is_regular_file(plain, pec);
+                    std::filesystem::path const part(plain.string() + ".part");
+                    part_exists = std::filesystem::is_regular_file(part, pec);
+                }
+                if (plain_exists && !part_exists)
+                {
+                    it = params.renamed_files.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
             for (int i = 0; i < ti.num_files(); ++i)
             {
                 if (params.renamed_files.contains(lt::file_index_t(i)))
