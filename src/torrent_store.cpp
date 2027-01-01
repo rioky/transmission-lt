@@ -3863,25 +3863,65 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             std::unordered_set<std::string> on_disk;
             bool walked = false;
             {
+                // Scope the walk to this torrent's top-level path
+                // components: many torrents share one download dir
+                // (e.g. _pics_train), and walking the whole tree for
+                // each made restore quadratic on USB disks.
+                std::set<std::string> top_dirs;
+                bool need_root_listing = false;
+                for (int i = 0; i < ti.num_files(); ++i)
+                {
+                    auto const path = ti.files().file_path(lt::file_index_t(i), "");
+                    auto const slash = path.find('/');
+                    if (slash == std::string::npos)
+                    {
+                        need_root_listing = true;
+                    }
+                    else
+                    {
+                        top_dirs.insert(path.substr(0, slash));
+                    }
+                }
                 std::error_code wec;
                 std::filesystem::path const root =
                     std::filesystem::path(destination).lexically_normal();
                 if (std::filesystem::is_directory(root, wec))
                 {
                     walked = true;
-                    for (auto it = std::filesystem::recursive_directory_iterator(root, wec);
-                         it != std::filesystem::recursive_directory_iterator();
-                         it.increment(wec))
+                    if (need_root_listing)
                     {
-                        if (wec)
+                        for (auto it = std::filesystem::directory_iterator(root, wec);
+                             it != std::filesystem::directory_iterator(); it.increment(wec))
                         {
-                            wec.clear();
+                            if (wec)
+                            {
+                                wec.clear();
+                                continue;
+                            }
+                            on_disk.insert(it->path().filename().generic_string());
+                        }
+                    }
+                    for (auto const& top : top_dirs)
+                    {
+                        std::filesystem::path const sub = root / top;
+                        if (!std::filesystem::is_directory(sub, wec))
+                        {
                             continue;
                         }
-                        auto const rel = it->path().lexically_relative(root);
-                        if (!rel.empty() && rel != ".")
+                        for (auto it = std::filesystem::recursive_directory_iterator(sub, wec);
+                             it != std::filesystem::recursive_directory_iterator();
+                             it.increment(wec))
                         {
-                            on_disk.insert(rel.generic_string());
+                            if (wec)
+                            {
+                                wec.clear();
+                                continue;
+                            }
+                            auto const rel = it->path().lexically_relative(root);
+                            if (!rel.empty() && rel != ".")
+                            {
+                                on_disk.insert(rel.generic_string());
+                            }
                         }
                     }
                 }
