@@ -14,6 +14,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 #include <libtorrent/add_torrent_params.hpp>
@@ -1678,12 +1679,21 @@ void TorrentStore::clear_partial_files(libtorrent::torrent_handle const& handle)
             return; // magnet without metadata yet: no file list
         }
         auto const& files = info->files();
+        lt::torrent_status const st = handle.status();
+        if (st.state == lt::torrent_status::checking_files
+            || st.state == lt::torrent_status::checking_resume_data)
+        {
+            // file_progress() is not authoritative yet; the
+            // state_changed handler retries once the check exits.
+            // (Also keeps the 15 s sweep from re-statting every
+            // file of a still-checking torrent.)
+            return;
+        }
         std::vector<std::int64_t> progress;
         handle.file_progress(progress);
         // A seeding/finished torrent has every file by definition;
         // file_progress() may still be empty (picker dropped once
         // seeding), so do not let a short/empty vector skip them.
-        lt::torrent_status const st = handle.status();
         bool const all_complete = st.is_seeding || st.is_finished;
         int part_seen = 0;
         int renames_issued = 0;
@@ -3757,7 +3767,38 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
         }();
         if (partial_naming && !destination.empty())
         {
-            std::error_code pec;
+            // One recursive walk instead of two stat()s per file:
+            // on USB-SATA disks the per-file stats (while libtorrent
+            // hashes the just-added torrents) made restore crawl.
+            // Directory listings are sequential and cheap; probe
+            // membership in memory. Fall back to stats when the
+            // destination is not there yet.
+            std::unordered_set<std::string> on_disk;
+            bool walked = false;
+            {
+                std::error_code wec;
+                std::filesystem::path const root =
+                    std::filesystem::path(destination).lexically_normal();
+                if (std::filesystem::is_directory(root, wec))
+                {
+                    walked = true;
+                    for (auto it = std::filesystem::recursive_directory_iterator(root, wec);
+                         it != std::filesystem::recursive_directory_iterator();
+                         it.increment(wec))
+                    {
+                        if (wec)
+                        {
+                            wec.clear();
+                            continue;
+                        }
+                        auto const rel = it->path().lexically_relative(root);
+                        if (!rel.empty() && rel != ".")
+                        {
+                            on_disk.insert(rel.generic_string());
+                        }
+                    }
+                }
+            }
             for (int i = 0; i < ti.num_files(); ++i)
             {
                 if (params.renamed_files.contains(lt::file_index_t(i)))
@@ -3769,13 +3810,26 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 {
                     continue;
                 }
-                std::filesystem::path const plain = std::filesystem::path(destination) / base_name;
-                if (std::filesystem::is_regular_file(plain, pec))
+                bool plain_exists = false;
+                bool part_exists = false;
+                if (walked)
                 {
-                    continue;
+                    plain_exists = on_disk.contains(base_name);
+                    part_exists = on_disk.contains(base_name + ".part");
                 }
-                std::filesystem::path const part(plain.string() + ".part");
-                if (std::filesystem::is_regular_file(part, pec))
+                else
+                {
+                    std::error_code pec;
+                    std::filesystem::path const plain =
+                        std::filesystem::path(destination) / base_name;
+                    plain_exists = std::filesystem::is_regular_file(plain, pec);
+                    if (!plain_exists)
+                    {
+                        std::filesystem::path const part(plain.string() + ".part");
+                        part_exists = std::filesystem::is_regular_file(part, pec);
+                    }
+                }
+                if (!plain_exists && part_exists)
                 {
                     params.renamed_files[lt::file_index_t(i)] = base_name + ".part";
                 }
@@ -4280,9 +4334,14 @@ void TorrentStore::restore_resume()
     // was still pending) would linger: strip them once here.
     if (rename_partial_files_enabled())
     {
+        // Only paused ones need it: resumed torrents already went
+        // through start_one()'s clear_partial_files().
         for (auto const& handle : all_handles())
         {
-            clear_partial_files(handle);
+            if (handle.status().flags & lt::torrent_flags::paused)
+            {
+                clear_partial_files(handle);
+            }
         }
     }
 }
