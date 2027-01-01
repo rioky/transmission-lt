@@ -3885,6 +3885,12 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
             std::unordered_set<std::string> on_disk;
             bool walked = false;
             {
+                // Small torrents probe by stat instead: walking a
+                // shared top-level directory (thousands of other
+                // torrents' files) to check a handful of files is
+                // slower on USB disks than a few stats.
+                if (ti.num_files() >= 256)
+                {
                 // Scope the walk to this torrent's top-level path
                 // components: many torrents share one download dir
                 // (e.g. _pics_train), and walking the whole tree for
@@ -3968,6 +3974,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                         on_disk.insert(found.begin(), found.end());
                     }
                 }
+                } // num_files() >= 256 walk
             }
             // Stale .part renames: the resume `files` list may
             // still name files .part while the disk holds the plain
