@@ -303,7 +303,17 @@ public:
     // dnd/priority, limits, ratio/idle, paused, destination).
     // Returns false when unusable (no .torrent, bad metainfo).
     bool restore_transmission_resume(libtorrent::bdecode_node const& root,
-                                     std::filesystem::path const& resume_path);
+                                     std::filesystem::path const& resume_path,
+                                     bool probe_now);
+    // Second restore pass: the .part probe deferred from
+    // restore_transmission_resume(probe_now=false), applied to the
+    // already-added handles so the list loads first.
+    void run_pending_probes();
+    // .part probe (stat incomplete files only); mutates
+    // params.renamed_files. Returns true when it ran.
+    bool apply_part_probe(libtorrent::torrent_info const& ti,
+                          libtorrent::add_torrent_params& params,
+                          std::string const& destination);
     // Blocklist: parse a Transmission blocklist text file, apply it
     // via session::set_ip_filter(), return the range count (0 on
     // error). update_blocklist() loads settings.blocklist_url
@@ -414,6 +424,15 @@ private:
     // torrent_checked_alert. Guarded by mutex_.
     std::unordered_set<int> verify_repause_;
     std::map<std::pair<int, std::string>, TrackerTimes> tracker_times_;
+    // Legacy torrents whose .part probe was deferred to
+    // run_pending_probes() (hash, destination, resume file).
+    struct PendingProbe
+    {
+        libtorrent::sha1_hash hash;
+        std::string destination;
+        std::filesystem::path resume_path;
+    };
+    std::vector<PendingProbe> pending_probes_;
     // Queue helpers; caller holds mutex_ unless noted.
     void enqueue_locked(int id, bool seed_queue);
     void dequeue_locked(int id);

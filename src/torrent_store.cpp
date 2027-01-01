@@ -441,6 +441,47 @@ void apply_transmission_progress(lt::add_torrent_params& params, lt::torrent_inf
     }
 }
 
+// True when every piece of the file is in have_pieces (complete
+// files are plain-named by construction, so probing them is
+// wasted disk time).
+bool file_complete_in(lt::torrent_info const& ti,
+                      lt::add_torrent_params const& params,
+                      lt::file_index_t index)
+{
+    if (params.have_pieces.size() < static_cast<std::size_t>(ti.num_pieces()))
+    {
+        return false;
+    }
+    auto const range = ti.files().file_piece_range(index);
+    for (auto piece = range._begin; piece < range._end; ++piece)
+    {
+        if (!params.have_pieces[lt::piece_index_t(static_cast<std::int32_t>(piece))])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Cheap (CPU-only) gate for the .part probe: some renamed_files
+// to validate, or some incomplete file.
+bool part_probe_needed(lt::torrent_info const& ti,
+                       lt::add_torrent_params const& params)
+{
+    if (!params.renamed_files.empty())
+    {
+        return true;
+    }
+    for (int i = 0; i < ti.num_files(); ++i)
+    {
+        if (!file_complete_in(ti, params, lt::file_index_t(i)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // rename-partial-files: whether a file path already carries the
 // ".part" suffix (exact, case-sensitive, as Transmission writes it).
 bool ends_with_part(std::string const& path)
@@ -3767,8 +3808,205 @@ void TorrentStore::save_resume_all()
     save_stats();
 }
 
+bool TorrentStore::apply_part_probe(lt::torrent_info const& ti,
+                                    lt::add_torrent_params& params,
+                                    std::string const& destination)
+{
+    // Older resumes recorded plain names even when the disk holds
+    // .part ones (the writer missed renamed_files). Probe: a
+    // missing plain file with a .part sibling gets the rename,
+    // or the restore reports 0% and re-downloads everything.
+    bool const partial_naming = [&] {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return settings_.rename_partial_files;
+    }();
+    bool const need_probe = part_probe_needed(ti, params);
+    if (!partial_naming || destination.empty() || !need_probe)
+    {
+        return false;
+    }
+    // Stat only the incomplete files (complete ones are skipped in
+    // the loops below). A recursive walk of the shared tree cost
+    // seconds per 10k-file torrent for a handful of incomplete
+    // files; stats scale with the incomplete count, not with
+    // directory size.
+    // Stale .part renames: the resume `files` list may still name
+    // files .part while the disk holds the plain versions (renamed
+    // back after a check). Looking for .part then finds nothing and
+    // the torrent reports 0% forever. Drop the rename when the
+    // plain file is there and the .part twin is not.
+    for (auto it = params.renamed_files.begin(); it != params.renamed_files.end();)
+    {
+        auto const renamed = it->second;
+        if (file_complete_in(ti, params, it->first))
+        {
+            // Complete files are plain-named by construction; the
+            // .part twin is gone without touching disk.
+            it = params.renamed_files.erase(it);
+            continue;
+        }
+        if (!ends_with_part(renamed))
+        {
+            ++it;
+            continue;
+        }
+        auto const plain_name = renamed.substr(0, renamed.size() - 5);
+        bool plain_exists = false;
+        bool part_exists = false;
+        {
+            std::error_code pec;
+            std::filesystem::path const plain =
+                std::filesystem::path(destination) / plain_name;
+            plain_exists = std::filesystem::is_regular_file(plain, pec);
+            std::filesystem::path const part(plain.string() + ".part");
+            part_exists = std::filesystem::is_regular_file(part, pec);
+        }
+        if (plain_exists && !part_exists)
+        {
+            it = params.renamed_files.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    for (int i = 0; i < ti.num_files(); ++i)
+    {
+        if (params.renamed_files.contains(lt::file_index_t(i))
+            || file_complete_in(ti, params, lt::file_index_t(i)))
+        {
+            continue;
+        }
+        auto const base_name = ti.files().file_path(lt::file_index_t(i), "");
+        if (base_name.empty() || ends_with_part(base_name))
+        {
+            continue;
+        }
+        bool plain_exists = false;
+        bool part_exists = false;
+        {
+            std::error_code pec;
+            std::filesystem::path const plain =
+                std::filesystem::path(destination) / base_name;
+            plain_exists = std::filesystem::is_regular_file(plain, pec);
+            if (!plain_exists)
+            {
+                std::filesystem::path const part(plain.string() + ".part");
+                part_exists = std::filesystem::is_regular_file(part, pec);
+            }
+        }
+        if (!plain_exists && part_exists)
+        {
+            params.renamed_files[lt::file_index_t(i)] = base_name + ".part";
+        }
+    }
+    return true;
+}
+
+void TorrentStore::run_pending_probes()
+{
+    auto pending = std::move(pending_probes_);
+    pending_probes_.clear();
+    for (auto const& job : pending)
+    {
+        std::ifstream in(job.resume_path, std::ios::binary);
+        std::vector<char> buf((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+        if (buf.empty())
+        {
+            continue;
+        }
+        lt::error_code bec;
+        lt::bdecode_node root = lt::bdecode(buf, bec);
+        if (bec || !root)
+        {
+            continue;
+        }
+        std::filesystem::path const torrent_file =
+            job.resume_path.parent_path().parent_path()
+            / "torrents" / (job.resume_path.stem().string() + ".torrent");
+        std::error_code tec;
+        if (!std::filesystem::is_regular_file(torrent_file, tec))
+        {
+            continue;
+        }
+        std::ifstream tin(torrent_file, std::ios::binary);
+        std::vector<char> bytes((std::istreambuf_iterator<char>(tin)),
+                                std::istreambuf_iterator<char>());
+        if (bytes.empty())
+        {
+            continue;
+        }
+        lt::error_code ec;
+        lt::torrent_info ti(bytes.data(), static_cast<int>(bytes.size()), ec);
+        if (ec)
+        {
+            continue;
+        }
+        lt::add_torrent_params params;
+        if (auto const progress = root.dict_find_dict("progress"))
+        {
+            apply_transmission_progress(params, ti, progress);
+        }
+        // Rebuild the initial renamed_files exactly as phase 1 did,
+        // so the probe diff can be applied as rename_file calls.
+        if (auto const saved_files = root.dict_find_list("files");
+            saved_files && saved_files.list_size() == ti.num_files())
+        {
+            for (int i = 0; i < ti.num_files(); ++i)
+            {
+                auto const saved = saved_files.list_string_value_at(i);
+                if (!saved.empty()
+                    && std::string(saved) != ti.files().file_path(lt::file_index_t(i), ""))
+                {
+                    params.renamed_files[lt::file_index_t(i)] = std::string(saved);
+                }
+            }
+        }
+        auto const initial_renamed = params.renamed_files;
+        if (!apply_part_probe(ti, params, job.destination))
+        {
+            continue;
+        }
+        auto const handle = engine_.session().find_torrent(job.hash);
+        if (!handle.is_valid())
+        {
+            continue;
+        }
+        auto const desired_name = [&](lt::file_index_t index) {
+            auto const found = params.renamed_files.find(index);
+            return found != params.renamed_files.end()
+                ? found->second
+                : ti.files().file_path(index, "");
+        };
+        auto const initial_name = [&](lt::file_index_t index) {
+            auto const found = initial_renamed.find(index);
+            return found != initial_renamed.end()
+                ? found->second
+                : ti.files().file_path(index, "");
+        };
+        std::set<lt::file_index_t> touched;
+        for (auto const& [index, _] : initial_renamed)
+        {
+            touched.insert(index);
+        }
+        for (auto const& [index, _] : params.renamed_files)
+        {
+            touched.insert(index);
+        }
+        for (auto const index : touched)
+        {
+            if (desired_name(index) != initial_name(index))
+            {
+                handle.rename_file(index, desired_name(index));
+            }
+        }
+    }
+}
+
 bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
-                                               std::filesystem::path const& resume_path)
+                                               std::filesystem::path const& resume_path,
+                                               bool probe_now)
 {
     auto leg_prev = std::chrono::steady_clock::now();
     std::int64_t leg_load = 0, leg_progress = 0, leg_probe = 0, leg_add = 0;
@@ -3906,173 +4144,15 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
         }
     }
     leg_mark(leg_progress);
-    auto probe_prev = std::chrono::steady_clock::now();
-    std::int64_t probe_pre = 0, probe_walk = 0, probe_first = 0, probe_second = 0;
-    auto const probe_mark = [&](std::int64_t& acc) {
-        auto const now = std::chrono::steady_clock::now();
-        acc += std::chrono::duration_cast<std::chrono::milliseconds>(now - probe_prev).count();
-        probe_prev = now;
-    };
-    // Older resumes recorded plain names even when the disk holds
-    // .part ones (the writer missed renamed_files). Probe: a
-    // missing plain file with a .part sibling gets the rename,
-    // or the restore reports 0% and re-downloads everything.
+    if (probe_now)
     {
-        bool const partial_naming = [&] {
-            std::lock_guard<std::mutex> lock(mutex_);
-            return settings_.rename_partial_files;
-        }();
-        // A file whose pieces are all in have_pieces is complete and
-        // therefore already plain-named (file_completed_alert strips
-        // .part), so probing it only wastes disk time: a completed
-        // 10k-file torrent used to walk its whole tree for nothing.
-        // Probe only when some renamed_files need validating or some
-        // file is incomplete.
-        auto const file_complete = [&](lt::file_index_t index) {
-            if (params.have_pieces.size()
-                < static_cast<std::size_t>(ti.num_pieces()))
-            {
-                return false;
-            }
-            auto const range = ti.files().file_piece_range(index);
-            for (auto piece = range._begin; piece < range._end; ++piece)
-            {
-                if (!params.have_pieces[lt::piece_index_t(static_cast<std::int32_t>(piece))])
-                {
-                    return false;
-                }
-            }
-            return true;
-        };
-        bool need_probe = !params.renamed_files.empty();
-        if (!need_probe)
-        {
-            for (int i = 0; i < ti.num_files(); ++i)
-            {
-                if (!file_complete(lt::file_index_t(i)))
-                {
-                    need_probe = true;
-                    break;
-                }
-            }
-        }
-        // Disk access is needed only for incomplete files: a complete
-        // file's rename is dropped (and its plain name assumed) from
-        // have_pieces alone, without a walk or stats. A complete
-        // 8k-file torrent with stale .part renames used to walk all
-        // its subdirectories for nothing.
-        bool need_disk = false;
-        for (auto const& [index, _] : params.renamed_files)
-        {
-            if (!file_complete(index))
-            {
-                need_disk = true;
-                break;
-            }
-        }
-        if (!need_disk)
-        {
-            for (int i = 0; i < ti.num_files(); ++i)
-            {
-                if (!params.renamed_files.contains(lt::file_index_t(i))
-                    && !file_complete(lt::file_index_t(i)))
-                {
-                    need_disk = true;
-                    break;
-                }
-            }
-        }
-        probe_mark(probe_pre);
-        if (partial_naming && !destination.empty() && need_probe)
-        {
-            // Stat only the incomplete files (complete ones are
-            // skipped above). A recursive walk of the shared tree
-            // cost seconds per 10k-file torrent for a handful of
-            // incomplete files; stats scale with the incomplete
-            // count, not with the directory size.
-            probe_mark(probe_walk);
-            // Stale .part renames: the resume `files` list may
-            // still name files .part while the disk holds the plain
-            // versions (renamed back after a check). Looking for
-            // .part then finds nothing and the torrent reports 0%
-            // forever. Drop the rename when the plain file is
-            // there and the .part twin is not.
-            for (auto it = params.renamed_files.begin(); it != params.renamed_files.end();)
-            {
-                auto const renamed = it->second;
-                if (file_complete(it->first))
-                {
-                    // Complete files are plain-named by construction;
-                    // the .part twin is gone without touching disk.
-                    it = params.renamed_files.erase(it);
-                    continue;
-                }
-                if (!ends_with_part(renamed))
-                {
-                    ++it;
-                    continue;
-                }
-                auto const plain_name = renamed.substr(0, renamed.size() - 5);
-                bool plain_exists = false;
-                bool part_exists = false;
-                {
-                    std::error_code pec;
-                    std::filesystem::path const plain =
-                        std::filesystem::path(destination) / plain_name;
-                    plain_exists = std::filesystem::is_regular_file(plain, pec);
-                    std::filesystem::path const part(plain.string() + ".part");
-                    part_exists = std::filesystem::is_regular_file(part, pec);
-                }
-                if (plain_exists && !part_exists)
-                {
-                    it = params.renamed_files.erase(it);
-                }
-                else
-                {
-                    ++it;
-                }
-            }
-            probe_mark(probe_first);
-            for (int i = 0; i < ti.num_files(); ++i)
-            {
-                if (params.renamed_files.contains(lt::file_index_t(i))
-                    || file_complete(lt::file_index_t(i)))
-                {
-                    continue;
-                }
-                auto const base_name = ti.files().file_path(lt::file_index_t(i), "");
-                if (base_name.empty() || ends_with_part(base_name))
-                {
-                    continue;
-                }
-                bool plain_exists = false;
-                bool part_exists = false;
-                {
-                    std::error_code pec;
-                    std::filesystem::path const plain =
-                        std::filesystem::path(destination) / base_name;
-                    plain_exists = std::filesystem::is_regular_file(plain, pec);
-                    if (!plain_exists)
-                    {
-                        std::filesystem::path const part(plain.string() + ".part");
-                        part_exists = std::filesystem::is_regular_file(part, pec);
-                    }
-                }
-                if (!plain_exists && part_exists)
-                {
-                    params.renamed_files[lt::file_index_t(i)] = base_name + ".part";
-                }
-            }
-            probe_mark(probe_second);
-            if (probe_pre + probe_walk + probe_first + probe_second > 2000)
-            {
-                std::cerr << "probe detail: " << resume_path.filename().string()
-                          << " pre=" << probe_pre << " walk=" << probe_walk
-                          << " first=" << probe_first << " second=" << probe_second
-                          << " files=" << ti.num_files()
-                          << " renamed=" << params.renamed_files.size() << '\n';
-            }
-        }
+        apply_part_probe(ti, params, destination);
+    }
+    else if (part_probe_needed(ti, params))
+    {
+        // Probe deferred: the list loads first, then
+        // run_pending_probes() fixes .part names on the handles.
+        pending_probes_.push_back({ti.info_hashes().get_best(), destination, resume_path});
     }
     leg_mark(leg_probe);
     if (!params.renamed_files.empty())
@@ -4212,6 +4292,7 @@ void TorrentStore::restore_resume()
     {
         return;
     }
+    pending_probes_.clear();
     // Periodically re-apply the queue / check caps while restoring:
     // start_one() resumes every unpaused torrent, and without an
     // intervening refresh hundreds would hash at once on the disk
@@ -4327,7 +4408,7 @@ void TorrentStore::restore_resume()
             {
                 return;
             }
-            restore_transmission_resume(root, resume_path);
+            restore_transmission_resume(root, resume_path, false);
             mark(timing_legacy);
             return;
         }
@@ -4537,6 +4618,11 @@ void TorrentStore::restore_resume()
             }
         }
     }
+    // The list is loaded by now: fix .part names on the handles
+    // (the probe deferred from phase 1). Torrents whose checks
+    // were started by add_torrent show as waiting/checking via the
+    // check cap in refresh_queue_activation() below.
+    run_pending_probes();
     // Re-queue torrents the sidecar recorded as queued but which
     // came back paused: start_one() only enqueued the resumed
     // ones, so queue-waiting torrents (paused by the queue, not
