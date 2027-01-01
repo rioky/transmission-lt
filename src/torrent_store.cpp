@@ -3906,6 +3906,13 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
         }
     }
     leg_mark(leg_progress);
+    auto probe_prev = std::chrono::steady_clock::now();
+    std::int64_t probe_pre = 0, probe_walk = 0, probe_first = 0, probe_second = 0;
+    auto const probe_mark = [&](std::int64_t& acc) {
+        auto const now = std::chrono::steady_clock::now();
+        acc += std::chrono::duration_cast<std::chrono::milliseconds>(now - probe_prev).count();
+        probe_prev = now;
+    };
     // Older resumes recorded plain names even when the disk holds
     // .part ones (the writer missed renamed_files). Probe: a
     // missing plain file with a .part sibling gets the rename,
@@ -3975,175 +3982,15 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 }
             }
         }
+        probe_mark(probe_pre);
         if (partial_naming && !destination.empty() && need_probe)
         {
-            // One recursive walk instead of two stat()s per file:
-            // on USB-SATA disks the per-file stats (while libtorrent
-            // hashes the just-added torrents) made restore crawl.
-            // Directory listings are sequential and cheap; probe
-            // membership in memory. Fall back to stats when the
-            // destination is not there yet.
-            std::unordered_set<std::string> on_disk;
-            bool walked = false;
-            {
-                // Small torrents probe by stat instead: walking a
-                // shared top-level directory (thousands of other
-                // torrents' files) to check a handful of files is
-                // slower on USB disks than a few stats.
-                if (need_disk && ti.num_files() >= 256)
-                {
-                // Scope the walk to this torrent's top-level path
-                // components: many torrents share one download dir
-                // (e.g. _pics_train), and walking the whole tree for
-                // each made restore quadratic on USB disks.
-                // Walk directories: normally the first two path
-                // components (e.g. "[Patreon]/073 Samara"), not the
-                // whole shared top-level tree. A torrent spanning
-                // several top dirs (Ferdinand: [Patreon], [Boosty],
-                // [Collection old]) used to walk all of them and
-                // stall restore for tens of seconds on USB disks.
-                // Files directly in a top dir fall back to it.
-                std::set<std::string> walk_dirs;
-                bool need_root_listing = false;
-                // Longest common directory prefix of all files: if
-                // every file lives under one sub-directory (the
-                // usual case), walk only that sub-directory instead
-                // of the whole shared top-level tree.
-                std::vector<std::string> common_dir;
-                bool first_file = true;
-                for (int i = 0; i < ti.num_files(); ++i)
-                {
-                    auto const path = ti.files().file_path(lt::file_index_t(i), "");
-                    if (path.find('/') == std::string::npos)
-                    {
-                        need_root_listing = true;
-                    }
-                    std::vector<std::string> dirs;
-                    std::string current;
-                    for (std::size_t pos = 0; pos < path.size(); ++pos)
-                    {
-                        if (path[pos] == '/')
-                        {
-                            if (!current.empty())
-                            {
-                                dirs.push_back(current);
-                                current.clear();
-                            }
-                        }
-                        else
-                        {
-                            current.push_back(path[pos]);
-                        }
-                    }
-                    // `dirs` holds only directory components: the
-                    // final component (the filename) is in `current`.
-                    if (dirs.size() >= 2)
-                    {
-                        walk_dirs.insert(dirs[0] + '/' + dirs[1]);
-                    }
-                    else if (!dirs.empty())
-                    {
-                        walk_dirs.insert(dirs[0]);
-                    }
-                    if (first_file)
-                    {
-                        common_dir = dirs;
-                        first_file = false;
-                    }
-                    else
-                    {
-                        std::size_t common = 0;
-                        while (common < common_dir.size()
-                               && common < dirs.size()
-                               && common_dir[common] == dirs[common])
-                        {
-                            ++common;
-                        }
-                        common_dir.resize(common);
-                    }
-                }
-                if (!common_dir.empty())
-                {
-                    // One sub-directory covers every file: drop the
-                    // top-level walk in favour of it.
-                    std::string joined;
-                    for (auto const& component : common_dir)
-                    {
-                        if (!joined.empty())
-                        {
-                            joined.push_back('/');
-                        }
-                        joined += component;
-                    }
-                    walk_dirs.clear();
-                    walk_dirs.insert(std::move(joined));
-                }
-                std::error_code wec;
-                std::filesystem::path const root =
-                    std::filesystem::path(destination).lexically_normal();
-                if (std::filesystem::is_directory(root, wec))
-                {
-                    walked = true;
-                    auto const root_key = root.string();
-                    auto const use_cached = [&](std::string const& key,
-                                                std::unordered_set<std::string>& out) -> bool {
-                        auto const it = probe_cache_.find({root_key, key});
-                        if (it == probe_cache_.end())
-                        {
-                            return false;
-                        }
-                        out.insert(it->second.begin(), it->second.end());
-                        return true;
-                    };
-                    if (need_root_listing && !use_cached("", on_disk))
-                    {
-                        std::unordered_set<std::string> listing;
-                        for (auto it = std::filesystem::directory_iterator(root, wec);
-                             it != std::filesystem::directory_iterator(); it.increment(wec))
-                        {
-                            if (wec)
-                            {
-                                wec.clear();
-                                continue;
-                            }
-                            listing.insert(it->path().filename().generic_string());
-                        }
-                        on_disk.insert(listing.begin(), listing.end());
-                        probe_cache_.emplace(std::make_pair(root_key, std::string{}), std::move(listing));
-                    }
-                    for (auto const& top : walk_dirs)
-                    {
-                        if (use_cached(top, on_disk))
-                        {
-                            continue;
-                        }
-                        std::filesystem::path const sub = root / top;
-                        if (!std::filesystem::is_directory(sub, wec))
-                        {
-                            continue;
-                        }
-                        std::unordered_set<std::string> found;
-                        for (auto it = std::filesystem::recursive_directory_iterator(sub, wec);
-                             it != std::filesystem::recursive_directory_iterator();
-                             it.increment(wec))
-                        {
-                            if (wec)
-                            {
-                                wec.clear();
-                                continue;
-                            }
-                            auto const rel = it->path().lexically_relative(root);
-                            if (!rel.empty() && rel != ".")
-                            {
-                                found.insert(rel.generic_string());
-                            }
-                        }
-                        probe_cache_.emplace(std::make_pair(root_key, top), std::move(found));
-                        on_disk.insert(found.begin(), found.end());
-                    }
-                }
-                } // num_files() >= 256 walk
-            }
+            // Stat only the incomplete files (complete ones are
+            // skipped above). A recursive walk of the shared tree
+            // cost seconds per 10k-file torrent for a handful of
+            // incomplete files; stats scale with the incomplete
+            // count, not with the directory size.
+            probe_mark(probe_walk);
             // Stale .part renames: the resume `files` list may
             // still name files .part while the disk holds the plain
             // versions (renamed back after a check). Looking for
@@ -4168,12 +4015,6 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 auto const plain_name = renamed.substr(0, renamed.size() - 5);
                 bool plain_exists = false;
                 bool part_exists = false;
-                if (walked)
-                {
-                    plain_exists = on_disk.contains(plain_name);
-                    part_exists = on_disk.contains(renamed);
-                }
-                else
                 {
                     std::error_code pec;
                     std::filesystem::path const plain =
@@ -4191,6 +4032,7 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                     ++it;
                 }
             }
+            probe_mark(probe_first);
             for (int i = 0; i < ti.num_files(); ++i)
             {
                 if (params.renamed_files.contains(lt::file_index_t(i))
@@ -4205,12 +4047,6 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 }
                 bool plain_exists = false;
                 bool part_exists = false;
-                if (walked)
-                {
-                    plain_exists = on_disk.contains(base_name);
-                    part_exists = on_disk.contains(base_name + ".part");
-                }
-                else
                 {
                     std::error_code pec;
                     std::filesystem::path const plain =
@@ -4226,6 +4062,15 @@ bool TorrentStore::restore_transmission_resume(lt::bdecode_node const& root,
                 {
                     params.renamed_files[lt::file_index_t(i)] = base_name + ".part";
                 }
+            }
+            probe_mark(probe_second);
+            if (probe_pre + probe_walk + probe_first + probe_second > 2000)
+            {
+                std::cerr << "probe detail: " << resume_path.filename().string()
+                          << " pre=" << probe_pre << " walk=" << probe_walk
+                          << " first=" << probe_first << " second=" << probe_second
+                          << " files=" << ti.num_files()
+                          << " renamed=" << params.renamed_files.size() << '\n';
             }
         }
     }
@@ -4367,7 +4212,6 @@ void TorrentStore::restore_resume()
     {
         return;
     }
-    probe_cache_.clear();
     // Periodically re-apply the queue / check caps while restoring:
     // start_one() resumes every unpaused torrent, and without an
     // intervening refresh hundreds would hash at once on the disk
