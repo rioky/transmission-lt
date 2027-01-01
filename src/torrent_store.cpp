@@ -1692,7 +1692,7 @@ void TorrentStore::refresh_queue_activation()
                 continue;
             }
             auto const disk = disk_key_for(meta.download_dir.empty()
-                                               ? found.save_path()
+                                               ? std::filesystem::path(found.save_path())
                                                : meta.download_dir);
             bool const verifying = [&] {
                 std::lock_guard<std::mutex> lock(mutex_);
