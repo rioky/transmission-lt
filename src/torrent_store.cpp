@@ -3794,6 +3794,12 @@ void TorrentStore::on_store_alert(libtorrent::alert const* alert)
         {
             a->handle.pause();
             mark_partial_files(a->handle);
+            // Drop the cap entry too: refresh_queue_activation() below
+            // would otherwise resume the still-checking torrent at
+            // once (paused + cap_paused_ means "cap had it"), undoing
+            // the re-pause and leaving the verify torrent running.
+            std::lock_guard<std::mutex> lock(mutex_);
+            cap_paused_.erase(id);
         }
         // A check slot just freed: start the next queued check
         // now instead of waiting for the next sweep (15 s). The
