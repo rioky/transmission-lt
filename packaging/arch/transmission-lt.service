@@ -9,6 +9,7 @@ Documentation=https://github.com/rioky/transmission-lt
 
 [Service]
 Type=simple
+TimeoutStopSec=30
 ExecStart=/usr/bin/transmission-lt --config-dir %h/.config/transmission-daemon
 Restart=on-failure
 RestartSec=5

@@ -2102,6 +2102,9 @@ void TorrentStore::start_one(int id)
         if (auto const it = metas_.find(id); it != metas_.end())
         {
             it->second.start_date = now_epoch_seconds();
+            // A manual start supersedes cap/verify pauses.
+            cap_paused_.erase(id);
+            verify_repause_.erase(id);
             // Append only when not already queued: re-starting a
             // torrent keeps its existing place.
             bool const already = std::find(download_queue_.begin(), download_queue_.end(), id)
@@ -2135,6 +2138,7 @@ void TorrentStore::pause(std::vector<int> const& ids)
         }
         std::lock_guard<std::mutex> lock(mutex_);
         cap_paused_.erase(id); // user pause: the cap must not resume it
+        verify_repause_.erase(id); // user pause wins over a verify re-pause
         dequeue_locked(id);
     }
     refresh_queue_activation(); // promote the next torrent into the slot
@@ -2177,6 +2181,7 @@ void TorrentStore::remove(std::vector<int> const& ids, bool delete_files)
             }
             metas_.erase(id);
             dequeue_locked(id);
+            verify_repause_.erase(id);
         }
         // Drop the resume / metainfo copies too, or restore on the
         // next start resurrects the removed torrent. Best effort:
@@ -2681,6 +2686,8 @@ void TorrentStore::start_now(std::vector<int> const& ids)
             if (auto const it = metas_.find(id); it != metas_.end())
             {
                 it->second.start_date = now_epoch_seconds();
+                cap_paused_.erase(id);
+                verify_repause_.erase(id);
                 move_to_front_locked(id, seed_queue);
             }
         }
@@ -2979,6 +2986,8 @@ void TorrentStore::load_stats()
     }
 }
 
+bool write_file_atomic(std::filesystem::path const& path, std::string const& content);
+
 void TorrentStore::save_stats()
 {
     if (resume_dir_.empty())
@@ -2996,11 +3005,7 @@ void TorrentStore::save_stats()
     doc["session_count"] = stats_base_.session_count + 1;
     std::error_code ec;
     std::filesystem::create_directories(resume_dir_, ec);
-    std::ofstream out(resume_dir_ / "stats.json", std::ios::trunc);
-    if (out)
-    {
-        out << doc.dump(2) << '\n';
-    }
+    write_file_atomic(resume_dir_ / "stats.json", doc.dump(2) + '\n');
 }
 
 // --- bandwidth groups (M9) --------------------------------------------------
@@ -3329,6 +3334,32 @@ std::string benc_dict(std::vector<std::pair<std::string, std::string>> entries)
 
 } // namespace
 
+// Write via a sibling tmp file + rename, so a SIGKILL mid-write
+// leaves the previous complete file in place.
+bool write_file_atomic(std::filesystem::path const& path, std::string const& content)
+{
+    std::filesystem::path tmp_path = path;
+    tmp_path += ".tmp";
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out)
+        {
+            return false;
+        }
+        out << content;
+        out.flush();
+        if (!out)
+        {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, path, ec);
+    return !ec;
+}
+
 // Writes a .resume in the upstream Transmission format (destination,
 // files, progress bitfields, dnd/priority, limits, ratio/idle,
 // paused, totals), so the two daemons can share one config dir and
@@ -3349,12 +3380,8 @@ void TorrentStore::write_transmission_resume(lt::save_resume_data_alert const& r
         std::string resume_name = hash_hex_upper(rd.params.info_hashes.get_best());
         std::transform(resume_name.begin(), resume_name.end(), resume_name.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        std::ofstream out(resume_dir_ / (resume_name + ".resume"),
-                          std::ios::binary | std::ios::trunc);
-        if (out)
-        {
-            out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
-        }
+        write_file_atomic(resume_dir_ / (resume_name + ".resume"),
+                          std::string(buf.data(), buf.size()));
         return;
     }
     TorrentMeta meta;
@@ -3540,7 +3567,19 @@ void TorrentStore::write_transmission_resume(lt::save_resume_data_alert const& r
     int const max_peers = meta.has_peer_limit ? (meta.peer_limit < 0 ? 65535 : meta.peer_limit) : 65535;
     entries.emplace_back("max-peers", benc_int(max_peers));
     entries.emplace_back("name", benc_string(!meta.name.empty() ? meta.name : info->name()));
-    entries.emplace_back("paused", benc_int(bool(params.flags & lt::torrent_flags::paused) ? 1 : 0));
+    // User intent, not current activity (upstream start_when_stable):
+    // queued torrents save unpaused so restore re-starts them and
+    // the queue activation re-pauses beyond the limit; verify()
+    // torrents save paused, as they were unpaused only to hash.
+    bool const resume_paused = [&] {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bool const in_queue = std::find(download_queue_.begin(), download_queue_.end(), meta.id)
+                                  != download_queue_.end()
+            || std::find(seed_queue_.begin(), seed_queue_.end(), meta.id) != seed_queue_.end();
+        return verify_repause_.contains(meta.id)
+            || (bool(params.flags & lt::torrent_flags::paused) && !in_queue);
+    }();
+    entries.emplace_back("paused", benc_int(resume_paused ? 1 : 0));
     entries.emplace_back("priority", benc_int_list(priority));
     entries.emplace_back("progress", benc_dict({
         {"blocks", benc_string(blocks)},
@@ -3570,12 +3609,8 @@ void TorrentStore::write_transmission_resume(lt::save_resume_data_alert const& r
     std::string resume_name = hash_hex_upper(params.info_hashes.get_best());
     std::transform(resume_name.begin(), resume_name.end(), resume_name.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    std::ofstream out(resume_dir_ / (resume_name + ".resume"),
-                      std::ios::binary | std::ios::trunc);
-    if (out)
-    {
-        out << benc_dict(std::move(entries));
-    }
+    write_file_atomic(resume_dir_ / (resume_name + ".resume"),
+                      benc_dict(std::move(entries)));
 }
 
 void TorrentStore::on_store_alert(libtorrent::alert const* alert)
@@ -3866,10 +3901,12 @@ void TorrentStore::write_torrents_json(std::vector<TorrentMeta> const& snapshot)
     {
         return;
     }
-    // Queue membership by id, so a paused torrent that is only
-    // waiting for a queue slot (not user-paused) can be re-queued
-    // on restore: its resume alone says paused=1 either way.
+    // Queue membership by id: a queued torrent paused by the queue
+    // (not by the user) saves "paused" as 0, mirroring upstream
+    // start_when_stable, so restore re-starts it and the queue
+    // activation re-pauses it beyond the limit.
     std::map<int, std::string> queue_by_id;
+    std::unordered_set<int> verifying_ids;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (int id : download_queue_)
@@ -3880,6 +3917,7 @@ void TorrentStore::write_torrents_json(std::vector<TorrentMeta> const& snapshot)
         {
             queue_by_id[id] = "seed";
         }
+        verifying_ids = verify_repause_;
     }
     nlohmann::json arr = nlohmann::json::array();
     for (auto const& m : snapshot)
@@ -3898,7 +3936,12 @@ void TorrentStore::write_torrents_json(std::vector<TorrentMeta> const& snapshot)
         }();
         j["paused"] = [&] {
             auto const h = handle(m.id);
-            return h && bool(h->status().flags & lt::torrent_flags::paused);
+            bool const handle_paused = h && bool(h->status().flags & lt::torrent_flags::paused);
+            // User intent, not current activity: queued torrents
+            // save unpaused (restore re-pauses beyond the limit),
+            // verify() torrents save paused (they were unpaused
+            // only for the check).
+            return verifying_ids.contains(m.id) || (handle_paused && !queue_by_id.contains(m.id));
         }();
         j["labels"] = m.labels;
         j["added_date"] = m.added_date;
@@ -3928,11 +3971,7 @@ void TorrentStore::write_torrents_json(std::vector<TorrentMeta> const& snapshot)
     }
     std::error_code ec;
     std::filesystem::create_directories(resume_dir_, ec);
-    std::ofstream out(resume_dir_ / "torrents.json", std::ios::trunc);
-    if (out)
-    {
-        out << arr.dump(2) << '\n';
-    }
+    write_file_atomic(resume_dir_ / "torrents.json", arr.dump(2) + '\n');
 }
 
 void TorrentStore::save_resume_all()
@@ -3951,9 +3990,17 @@ void TorrentStore::save_resume_all()
         h.save_resume_data(lt::torrent_handle::only_if_modified);
     }
     // Bounded wait for the alerts (Engine alert thread writes files).
-    for (int i = 0; i < 100 && pending_resumes_.load() > 0; ++i)
+    // 30 s, not 5: ~2000 torrents write their resume data in the
+    // background, and a shorter cap left some torrents on the
+    // previous run's resume after a shutdown.
+    for (int i = 0; i < 600 && pending_resumes_.load() > 0; ++i)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+    if (pending_resumes_.load() > 0)
+    {
+        std::cerr << "save_resume_all: " << pending_resumes_.load()
+                  << " resume writes still pending after 30 s\n";
     }
     write_torrents_json(metas()); // snapshot, no lock held while probing handles
     save_stats();
@@ -4496,6 +4543,8 @@ void TorrentStore::restore_resume()
         std::lock_guard<std::mutex> lock(mutex_);
         deferred_starts_.clear();
         cap_paused_.clear();
+        verify_repause_.clear();
+        complete_recheck_pending_.clear();
     }
     // Periodically re-apply the queue / check caps while restoring:
     // start_one() resumes every unpaused torrent, and without an

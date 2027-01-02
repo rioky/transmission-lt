@@ -107,6 +107,10 @@ int main(int argc, char const* argv[])
 
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+#if !defined(_WIN32)
+    // A client closing early must not kill the daemon mid-response.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 
     engine.start();
     // RPC up before restore: with ~2000 torrents restore takes

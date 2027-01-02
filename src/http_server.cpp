@@ -705,6 +705,18 @@ void HttpServer::accept_loop(Socket listen_socket, Handler handler)
         {
             remote_address = address_text;
         }
+        // Bound each read: a client that connects and holds the socket
+        // open must not stall stop() (which joins every worker) for
+        // the whole systemd TimeoutStopSec.
+#if defined(_WIN32)
+        DWORD const rcv_timeout_ms = 10'000;
+        ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+                     reinterpret_cast<char const*>(&rcv_timeout_ms), sizeof(rcv_timeout_ms));
+#else
+        timeval rcv_timeout{};
+        rcv_timeout.tv_sec = 10;
+        ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout, sizeof(rcv_timeout));
+#endif
         try
         {
             std::lock_guard<std::mutex> lock(workers_mutex_);
