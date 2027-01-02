@@ -199,6 +199,10 @@ public:
     TorrentStore(Engine& engine, Settings const& settings,
                  std::filesystem::path resume_dir = {});
     ~TorrentStore();
+    // Stop the sweep thread (idempotent). Call before Engine::stop():
+    // the sweep touches session handles, so it must not run while
+    // engine.stop() pauses / resets the session.
+    void stop_sweep();
     TorrentStore(TorrentStore const&) = delete;
     TorrentStore& operator=(TorrentStore const&) = delete;
     void set_settings(Settings const& settings);

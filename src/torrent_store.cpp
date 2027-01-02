@@ -683,13 +683,18 @@ TorrentStore::TorrentStore(Engine& engine, Settings const& settings,
     sweep_thread_ = std::thread(&TorrentStore::sweep_loop, this);
 }
 
-TorrentStore::~TorrentStore()
+void TorrentStore::stop_sweep()
 {
     sweep_running_.store(false);
-    if (sweep_thread_.joinable())
+    if (sweep_thread_.joinable() && sweep_thread_.get_id() != std::this_thread::get_id())
     {
         sweep_thread_.join();
     }
+}
+
+TorrentStore::~TorrentStore()
+{
+    stop_sweep();
 }
 
 void TorrentStore::sweep_loop()

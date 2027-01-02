@@ -139,6 +139,10 @@ int main(int argc, char const* argv[])
     {
         rpc->stop();
     }
+    // Stop the sweep before destroying the session: it probes
+    // handles, and a sweep racing engine.stop() segfaulted once
+    // (03:16 shutdown: settings never saved, resume luckily was).
+    store.stop_sweep();
     store.save_resume_all();
     engine.stop();
     try
