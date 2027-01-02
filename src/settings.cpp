@@ -647,7 +647,17 @@ bool Settings::load_from_file(std::filesystem::path const& config_dir) const
     {
         throw std::runtime_error("cannot open " + file.string());
     }
-    tmp.load_from_json(nlohmann::json::parse(in));
+    try
+    {
+        tmp.load_from_json(nlohmann::json::parse(in));
+    }
+    catch (...)
+    {
+        // Empty / zeroed / half-written file (a reboot racing the
+        // shutdown save): fall back to defaults instead of dying
+        // in a restart loop; the next save rewrites the file.
+        return false;
+    }
     *const_cast<Settings*>(this) = std::move(tmp);
     return true;
 }
@@ -656,12 +666,30 @@ void Settings::save_to_file(std::filesystem::path const& config_dir) const
 {
     std::filesystem::create_directories(config_dir);
     auto const file = config_dir / "settings.json";
-    std::ofstream out(file);
-    if (!out)
+    // Write to a temp file and rename over the original: a reboot
+    // racing the shutdown save must not leave a zeroed settings.json
+    // behind (it used to, and the daemon died parsing it).
+    auto const tmp = file.string() + ".tmp";
     {
-        throw std::runtime_error("cannot write " + file.string());
+        std::ofstream out(tmp);
+        if (!out)
+        {
+            throw std::runtime_error("cannot write " + tmp);
+        }
+        out << to_json().dump(4) << '\n';
+        out.flush();
+        if (!out)
+        {
+            throw std::runtime_error("cannot write " + tmp);
+        }
     }
-    out << to_json().dump(4) << '\n';
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec)
+    {
+        std::filesystem::remove(tmp, ec);
+        throw std::runtime_error("cannot rename " + tmp + " to " + file.string());
+    }
 }
 
 std::filesystem::path Settings::default_config_dir()
