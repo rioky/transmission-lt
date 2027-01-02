@@ -1642,19 +1642,19 @@ void TorrentStore::refresh_queue_activation()
                 }
                 else
                 {
-                    // Pause beyond the limit even mid-check (a paused
-                    // torrent stops hashing and resumes when its slot
-                    // frees) -- except verify() torrents, whose check
-                    // must run to completion before the re-pause.
-                    bool const verifying = [&] {
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        return verify_repause_.contains(queue[i]);
-                    }();
-                    if (!verifying)
+                    // Let a mid-check torrent hash to completion: the
+                    // check cap bounds parallelism, and pausing beyond
+                    // the limit here stranded checks until a download
+                    // slot freed (status 1 forever). Once the check
+                    // exits, the next refresh pauses it as usual.
+                    auto const st = found->status();
+                    if (st.state == lt::torrent_status::checking_files
+                        || st.state == lt::torrent_status::checking_resume_data)
                     {
-                        found->pause();
-                        mark_partial_files(*found);
+                        continue;
                     }
+                    found->pause();
+                    mark_partial_files(*found);
                 }
             }
         }
@@ -1681,23 +1681,6 @@ void TorrentStore::refresh_queue_activation()
         std::size_t active = 0;
         std::map<std::string, std::size_t> active_by_disk;
         std::set<int> scanned;
-        // A torrent past its queue limit is paused by apply() above;
-        // the cap must not resurrect it over the queue limit.
-        auto const beyond_queue_limit = [&](int id) {
-            auto const at = [&](std::vector<int> const& queue,
-                                std::uint32_t size, bool enabled) {
-                if (!enabled || size == 0)
-                {
-                    return false;
-                }
-                auto const it = std::find(queue.begin(), queue.end(), id);
-                return it != queue.end()
-                    && static_cast<std::size_t>(it - queue.begin()) >= size;
-            };
-            return at(download, settings.download_queue_size,
-                      settings.download_queue_enabled)
-                || at(seed, settings.seed_queue_size, settings.seed_queue_enabled);
-        };
         for (auto const& meta : metas())
         {
             if (!meta.has_info_hash)
@@ -1763,6 +1746,23 @@ void TorrentStore::refresh_queue_activation()
             {
                 continue;
             }
+            // Only a torrent that will hash after this refresh
+            // (running, or cap-paused and about to resume) occupies
+            // a slot; a paused non-cap checker (queue/user pause)
+            // must not hog the slot from a cap-paused one.
+            bool const paused = bool(pausable[i].handle.status().flags
+                                     & lt::torrent_flags::paused);
+            if (paused)
+            {
+                bool const was_cap_paused = [&] {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    return cap_paused_.contains(pausable[i].id);
+                }();
+                if (!was_cap_paused)
+                {
+                    continue;
+                }
+            }
             keep[i] = true;
             ++kept_by_disk[pausable[i].disk];
             ++kept_global;
@@ -1783,7 +1783,7 @@ void TorrentStore::refresh_queue_activation()
                     std::lock_guard<std::mutex> lock(mutex_);
                     return cap_paused_.contains(pausable[i].id);
                 }();
-                if (paused && was_cap_paused && !beyond_queue_limit(pausable[i].id))
+                if (paused && was_cap_paused)
                 {
                     pausable[i].handle.resume();
                     clear_partial_files(pausable[i].handle);
